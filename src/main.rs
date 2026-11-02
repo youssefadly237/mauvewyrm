@@ -59,6 +59,10 @@ fn tab_label(tab: DeviceTab) -> &'static str {
 struct Profile {
     name: String,
     device: String,
+    #[serde(default)]
+    led: Vec<u8>,
+    #[serde(default)]
+    matrix: Vec<u8>,
 }
 
 struct Workspace {
@@ -67,6 +71,7 @@ struct Workspace {
     sidebar_open: bool,
     profiles: Vec<Profile>,
     selected_profile: Option<usize>,
+    status: String,
 }
 
 impl Workspace {
@@ -79,6 +84,7 @@ impl Workspace {
             sidebar_open: true,
             profiles,
             selected_profile,
+            status: "Idle".to_string(),
         }
     }
 
@@ -107,6 +113,8 @@ impl Workspace {
                 vec![Profile {
                     name: "Default".to_string(),
                     device: "K681".to_string(),
+                    led: Vec::new(),
+                    matrix: Vec::new(),
                 }]
             })
     }
@@ -161,6 +169,7 @@ impl Render for RootView {
         let sidebar_open = ws.sidebar_open;
         let active_device = ws.active_device;
         let active_tab = ws.active_tab;
+        let status = ws.status.clone();
 
         let available_w_raw: f32 = window.bounds().size.width.into();
         let mut available_w = available_w_raw;
@@ -245,7 +254,100 @@ impl Render for RootView {
                                             .child("Effects and advanced settings (coming soon).")
                                             .into_any_element(),
                                         DeviceTab::Settings => gpui::div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
                                             .child("Device settings (coming soon).")
+                                            .child(
+                                                gpui::div()
+                                                    .id(SharedString::from("probe-device"))
+                                                    .px_3()
+                                                    .py_1()
+                                                    .rounded_sm()
+                                                    .bg(gpui::rgb(0x2a2a3a))
+                                                    .cursor_pointer()
+                                                    .child("Probe device")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.workspace.update(cx, |ws, cx| {
+                                                                ws.status =
+                                                                    "Probing...".to_string();
+                                                                cx.notify();
+                                                            });
+                                                            let workspace = this.workspace.clone();
+                                                            window
+                                                                .spawn(cx, async move |cx| {
+                                                                    let msg =
+                                                                match k::k681::transport::read_led()
+                                                                {
+                                                                    Ok(data) => format!(
+                                                                        "LED ({} bytes): {}",
+                                                                        data.len(),
+                                                                        hex_preview(&data, 24)
+                                                                    ),
+                                                                    Err(err) => {
+                                                                        format!("Error: {err}")
+                                                                    }
+                                                                };
+                                                                    let _ = workspace.update(
+                                                                        cx,
+                                                                        |ws, cx| {
+                                                                            ws.status = msg;
+                                                                            cx.notify();
+                                                                        },
+                                                                    );
+                                                                })
+                                                                .detach();
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                gpui::div()
+                                                    .text_sm()
+                                                    .text_color(gpui::rgb(0x808090))
+                                                    .child("Diagnostic output"),
+                                            )
+                                            .child(
+                                                gpui::div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        gpui::div()
+                                                            .flex_1()
+                                                            .bg(gpui::rgb(0x0a0a0f))
+                                                            .border_1()
+                                                            .border_color(gpui::rgb(0x2a2a2e))
+                                                            .rounded_sm()
+                                                            .px_2()
+                                                            .py_1()
+                                                            .font_family("monospace")
+                                                            .text_color(gpui::rgb(0xd0d0e0))
+                                                            .overflow_hidden()
+                                                            .child(status.clone()),
+                                                    )
+                                                    .child(
+                                                        gpui::div()
+                                                            .id(SharedString::from("copy-status"))
+                                                            .px_2()
+                                                            .py_1()
+                                                            .rounded_sm()
+                                                            .bg(gpui::rgb(0x2a2a3a))
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .child("Copy")
+                                                            .on_click({
+                                                                let value = status.clone();
+                                                                move |_e, _w, cx| {
+                                                                    cx.write_to_clipboard(
+                                                                    gpui::ClipboardItem::new_string(
+                                                                        value.clone(),
+                                                                    ),
+                                                                );
+                                                                }
+                                                            }),
+                                                    ),
+                                            )
                                             .into_any_element(),
                                     },
                                 ),
@@ -358,6 +460,8 @@ impl Render for Sidebar {
                                     ws.profiles.push(Profile {
                                         name: "New profile".to_string(),
                                         device,
+                                        led: Vec::new(),
+                                        matrix: Vec::new(),
                                     });
                                     ws.selected_profile = Some(ws.profiles.len() - 1);
                                     ws.save_profiles();
@@ -548,6 +652,14 @@ fn device_row(
                 });
             }
         })
+}
+
+fn hex_preview(data: &[u8], count: usize) -> String {
+    data.iter()
+        .take(count)
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn main() {
