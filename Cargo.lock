@@ -3063,6 +3063,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mauvewyrm"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "maybe-rayon"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4277,13 +4286,6 @@ dependencies = [
  "getrandom 0.2.17",
  "libredox",
  "thiserror 1.0.69",
-]
-
-[[package]]
-name = "mauvewyrm"
-version = "0.1.0"
-dependencies = [
- "gpui",
 ]
 
 [[package]]
