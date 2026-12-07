@@ -14,19 +14,19 @@ pub const PACKET_LEN: usize = 520;
 pub const HEADER_LEN: usize = 8;
 
 /// Key matrix payload length (per layer).
-pub const MATRIX_LEN: usize = 128;
+pub const MATRIX_LEN: usize = 512;
 
 /// Matrix slot size in bytes.
 pub const MATRIX_SLOT_LEN: usize = 4;
 
-/// Number of matrix slots per layer.
+/// Number of matrix slots per layer (128 DWords).
 pub const MATRIX_SLOTS: usize = MATRIX_LEN / MATRIX_SLOT_LEN;
 
 /// LED/effect configuration block length.
 pub const LED_BLOCK_LEN: usize = 128;
 
-/// Colour-group payload body length.
-pub const COLOUR_GROUP_BODY_LEN: usize = 189;
+/// Colour-group payload body length (three 128-byte planes).
+pub const COLOUR_GROUP_BODY_LEN: usize = 384;
 
 /// Total colour-group packet body incl. header.
 pub const COLOUR_GROUP_LEN: usize = COLOUR_GROUP_BODY_LEN + HEADER_LEN;

@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+# I should be replacing this with gpui-kit
+# actually zed created a new repo and gpui will get its own thing
 gpui = "0.2.2"
 hidapi = "2.6.7"
 serde = { version = "1.0.229", features = ["derive"] }

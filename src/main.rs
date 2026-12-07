@@ -63,6 +63,8 @@ struct Profile {
     led: Vec<u8>,
     #[serde(default)]
     matrix: Vec<u8>,
+    #[serde(default)]
+    rgb: Vec<u8>,
 }
 
 struct Workspace {
@@ -115,6 +117,7 @@ impl Workspace {
                     device: "K681".to_string(),
                     led: Vec::new(),
                     matrix: Vec::new(),
+                    rgb: Vec::new(),
                 }]
             })
     }
@@ -258,6 +261,7 @@ impl Render for RootView {
                                             .flex_col()
                                             .gap_2()
                                             .child("Device settings (coming soon).")
+                                            .child(capture_flash_row(self.workspace.clone()))
                                             .child(
                                                 gpui::div()
                                                     .id(SharedString::from("probe-device"))
@@ -348,6 +352,7 @@ impl Render for RootView {
                                                             }),
                                                     ),
                                             )
+                                            .child(factory_reset_button(self.workspace.clone()))
                                             .into_any_element(),
                                     },
                                 ),
@@ -462,6 +467,7 @@ impl Render for Sidebar {
                                         device,
                                         led: Vec::new(),
                                         matrix: Vec::new(),
+                                        rgb: Vec::new(),
                                     });
                                     ws.selected_profile = Some(ws.profiles.len() - 1);
                                     ws.save_profiles();
@@ -662,6 +668,173 @@ fn hex_preview(data: &[u8], count: usize) -> String {
         .join(" ")
 }
 
+fn capture_flash_row(workspace: Entity<Workspace>) -> impl IntoElement {
+    gpui::div()
+        .flex()
+        .gap_2()
+        .child(
+            gpui::div()
+                .id(SharedString::from("capture-profile"))
+                .px_3()
+                .py_1()
+                .rounded_sm()
+                .bg(gpui::rgb(0x2a2a3a))
+                .cursor_pointer()
+                .child("Capture device")
+                .on_click({
+                    let workspace = workspace.clone();
+                    move |_event, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            ws.status = "Capturing...".to_string();
+                            cx.notify();
+                        });
+                        let workspace_bg = workspace.clone();
+                        window.spawn(cx, async move |cx| {
+                            let result = (
+                                k::k681::transport::read_led(),
+                                k::k681::transport::read_all_matrix(),
+                                k::k681::transport::read_rgb(),
+                            );
+                            let msg = match result {
+                                (Ok(led), Ok(matrix), Ok(rgb)) => {
+                                    let mut ok_msg = format!(
+                                        "Captured LED {}B, matrix {}B, light bar {}B",
+                                        led.len(),
+                                        matrix.len(),
+                                        rgb.len()
+                                    );
+                                    let _ = workspace_bg.update(cx, |ws, cx| {
+                                        if let Some(idx) = ws.selected_profile {
+                                            if idx < ws.profiles.len() {
+                                                ws.profiles[idx].led = led;
+                                                ws.profiles[idx].matrix = matrix;
+                                                ws.profiles[idx].rgb = rgb;
+                                                ws.save_profiles();
+                                            } else {
+                                                ok_msg = "No selected profile".to_string();
+                                            }
+                                        } else {
+                                            ok_msg = "No selected profile".to_string();
+                                        }
+                                        ws.status = ok_msg.clone();
+                                        cx.notify();
+                                    });
+                                    ok_msg
+                                }
+                                (Err(e), _, _) => format!("Error: {e}"),
+                                (_, Err(e), _) => format!("Error: {e}"),
+                                (_, _, Err(e)) => format!("Error: {e}"),
+                            };
+                            let _ = workspace_bg.update(cx, |ws, cx| {
+                                ws.status = msg;
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                }),
+        )
+        .child(
+            gpui::div()
+                .id(SharedString::from("flash-profile"))
+                .px_3()
+                .py_1()
+                .rounded_sm()
+                .bg(gpui::rgb(0x2a2a3a))
+                .cursor_pointer()
+                .child("Flash profile")
+                .on_click({
+                    let workspace = workspace.clone();
+                    move |_event, window, cx| {
+                        let snapshot = {
+                            let ws = workspace.read(cx);
+                            ws.selected_profile
+                                .and_then(|idx| ws.profiles.get(idx))
+                                .map(|p| (p.led.clone(), p.matrix.clone(), p.rgb.clone()))
+                        };
+                        workspace.update(cx, |ws, cx| {
+                            ws.status = "Flashing...".to_string();
+                            cx.notify();
+                        });
+                        let workspace_bg = workspace.clone();
+                        window.spawn(cx, async move |cx| {
+                            let msg = match snapshot {
+                                Some((led, matrix, rgb)) => {
+                                    let sizes_ok = led.len() == 128
+                                        && matrix.len() == 2048
+                                        && (rgb.is_empty() || rgb.len() == 512);
+                                    if !sizes_ok {
+                                        format!(
+                                            "Profile sizes are LED {}B, matrix {}B, light bar {}B; expected 128/2048/512",
+                                            led.len(),
+                                            matrix.len(),
+                                            rgb.len()
+                                        )
+                                    } else {
+                                        let mat_res =
+                                            k::k681::transport::write_all_matrix(&matrix);
+                                        let led_res = k::k681::transport::write_led(&led);
+                                        let rgb_res = if rgb.is_empty() {
+                                            Ok(())
+                                        } else {
+                                            k::k681::transport::write_rgb(&rgb)
+                                        };
+                                        match (mat_res, led_res, rgb_res) {
+                                            (Ok(()), Ok(()), Ok(())) => {
+                                                "Flashed selected profile".to_string()
+                                            }
+                                            (Err(e), _, _) => format!("Matrix error: {e}"),
+                                            (_, Err(e), _) => format!("LED error: {e}"),
+                                            (_, _, Err(e)) => format!("Light-bar error: {e}"),
+                                        }
+                                    }
+                                }
+                                None => "Selected profile has no stored data".to_string(),
+                            };
+                            let _ = workspace_bg.update(cx, |ws, cx| {
+                                ws.status = msg;
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                }),
+        )
+}
+
+fn factory_reset_button(workspace: Entity<Workspace>) -> impl IntoElement {
+    gpui::div()
+        .id(SharedString::from("factory-reset"))
+        .px_3()
+        .py_1()
+        .rounded_sm()
+        .bg(gpui::rgb(0x5a2020))
+        .cursor_pointer()
+        .child("Factory reset device")
+        .on_click({
+            let workspace = workspace.clone();
+            move |_event, window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.status = "Factory resetting...".to_string();
+                    cx.notify();
+                });
+                let workspace_bg = workspace.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        let msg = match k::k681::transport::reset_to_factory() {
+                            Ok(()) => "Factory reset complete".to_string(),
+                            Err(e) => format!("Reset error: {e}"),
+                        };
+                        let _ = workspace_bg.update(cx, |ws, cx| {
+                            ws.status = msg;
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+            }
+        })
+}
+
 fn main() {
     let app = Application::new();
     app.run(|cx: &mut gpui::App| {
@@ -693,4 +866,39 @@ fn main() {
         .unwrap();
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DeviceKind, DeviceTab, Profile, hex_preview};
+
+    #[test]
+    fn hex_preview_formats_bytes() {
+        assert_eq!(hex_preview(&[0x5a, 0xa5, 0x10], 8), "5a a5 10");
+        assert_eq!(hex_preview(&[1, 2, 3, 4], 2), "01 02");
+    }
+
+    #[test]
+    fn profile_round_trips_through_json() {
+        let profile = Profile {
+            name: "Default".to_string(),
+            device: "K681".to_string(),
+            led: vec![0x5a, 0xa5],
+            matrix: vec![1, 2, 3],
+            rgb: vec![4, 5, 6],
+        };
+        let json = serde_json::to_string(&profile).unwrap();
+        let decoded: Profile = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.name, "Default");
+        assert_eq!(decoded.device, "K681");
+        assert_eq!(decoded.led, vec![0x5a, 0xa5]);
+        assert_eq!(decoded.matrix, vec![1, 2, 3]);
+        assert_eq!(decoded.rgb, vec![4, 5, 6]);
+    }
+
+    #[test]
+    fn device_tab_sets_are_distinct() {
+        assert!(DeviceKind::K681.tabs().contains(&DeviceTab::Rgb));
+        assert!(!DeviceKind::M725.tabs().contains(&DeviceTab::Rgb));
+    }
 }

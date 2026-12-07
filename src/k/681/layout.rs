@@ -584,3 +584,37 @@ pub const KEYS: &[KeySpec] = &[
 
 pub const CANVAS_W: f32 = 648.0;
 pub const CANVAS_H: f32 = 272.0;
+
+#[cfg(test)]
+mod tests {
+    use super::KEYS;
+
+    #[test]
+    fn keyboard_has_eighty_one_keys() {
+        assert_eq!(KEYS.len(), 81);
+    }
+
+    #[test]
+    fn every_key_is_non_empty() {
+        for key in KEYS {
+            assert!(!key.label.is_empty());
+            assert!(key.w > 0.0);
+            assert!(key.h > 0.0);
+        }
+    }
+
+    #[test]
+    fn keys_do_not_overlap() {
+        for (i, a) in KEYS.iter().enumerate() {
+            for (j, b) in KEYS.iter().enumerate() {
+                if i < j {
+                    let overlap = a.x < (b.x + b.w)
+                        && b.x < (a.x + a.w)
+                        && a.y < (b.y + b.h)
+                        && b.y < (a.y + a.h);
+                    assert!(!overlap, "overlap between {} and {}", a.label, b.label);
+                }
+            }
+        }
+    }
+}
