@@ -555,7 +555,7 @@ struct KeyboardPreview {
 
 impl RenderOnce for KeyboardPreview {
     fn render(self, _window: &mut Window, _cx: &mut gpui::App) -> impl IntoElement {
-        use k::k681::layout::{CANVAS_H, CANVAS_W, KEYS};
+        use k::k681::layout::{CANVAS_H, CANVAS_W, KEYS, KNOB};
 
         let scale = self.scale;
         let mut container = gpui::div()
@@ -602,10 +602,10 @@ impl RenderOnce for KeyboardPreview {
         container = container.child(
             gpui::div()
                 .absolute()
-                .left(gpui::px(599.5 * scale))
-                .top(gpui::px(24.0 * scale))
-                .w(gpui::px(32.0 * scale))
-                .h(gpui::px(32.0 * scale))
+                .left(gpui::px(KNOB.x * scale))
+                .top(gpui::px(KNOB.y * scale))
+                .w(gpui::px(KNOB.w * scale))
+                .h(gpui::px(KNOB.h * scale))
                 .rounded_full()
                 .flex()
                 .items_center()

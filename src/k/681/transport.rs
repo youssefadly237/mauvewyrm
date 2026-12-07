@@ -6,15 +6,15 @@
 //! This mirrors the reverse-engineered Python probe and keeps the blocking I/O
 //! easy to move onto a background executor from the GPUI layer.
 
+use super::protocol::{
+    COLOUR_GROUP_BODY_LEN, CONFIG_INTERFACE_NUMBER, Command, DEFAULT_COLOUR_GROUP, HDR_COMMAND,
+    HDR_LENGTH_HI, HDR_LENGTH_LO, HDR_PAGE_COUNT, HDR_PAGE_INDEX, HDR_PARAM, HDR_REPORT_ID,
+    HDR_RESERVED, HEADER_LEN, LED_BLOCK_LEN, MATRIX_LAYER_COUNT, MATRIX_LEN, PACKET_LEN,
+    PAGE_COUNT_ONE, PAGE_INDEX_FIRST, PARAM_NONE, PRODUCT_ID, REPORT_ID, RGB_TABLE_LEN, VENDOR_ID,
+};
 use hidapi::HidApi;
 use std::thread;
 use std::time::Duration;
-
-pub const VID: u16 = 0x258a;
-pub const PID: u16 = 0x010c;
-pub const CONFIG_INTERFACE: i32 = 1;
-pub const REPORT_ID: u8 = 6;
-pub const PACKET_LEN: usize = 520;
 
 #[derive(Debug)]
 pub struct K681Device {
@@ -48,26 +48,31 @@ fn open() -> Result<hidapi::HidDevice> {
     let info = api
         .device_list()
         .find(|d| {
-            d.vendor_id() == VID
-                && d.product_id() == PID
-                && d.interface_number() == CONFIG_INTERFACE
+            d.vendor_id() == VENDOR_ID
+                && d.product_id() == PRODUCT_ID
+                && d.interface_number() == CONFIG_INTERFACE_NUMBER
         })
         .ok_or(TransportError::NoDevice)?;
     info.open_device(&api)
         .map_err(|e| TransportError::Hid(e.to_string()))
 }
 
-pub fn exchange(cmd: u8, param: u8, pages: u8, page: u8, plen: u16) -> Result<Vec<u8>> {
+/// Issue a read command and return the full 520-byte response.
+///
+/// `cmd` names the write command; the read flag is applied here. The command
+/// byte is *not* the report id, even when both happen to be `0x06`.
+pub fn exchange(cmd: Command, param: u8, pages: u8, page: u8, plen: u16) -> Result<Vec<u8>> {
     let dev = open()?;
     let mut request = vec![0u8; PACKET_LEN];
-    request[0] = REPORT_ID;
-    request[1] = cmd | 0x80;
-    request[2] = param;
-    request[3] = 0;
-    request[4] = pages;
-    request[5] = page;
-    request[6] = (plen & 0xff) as u8;
-    request[7] = ((plen >> 8) & 0xff) as u8;
+    request[HDR_REPORT_ID] = REPORT_ID;
+    request[HDR_COMMAND] = cmd.read_byte();
+    request[HDR_PARAM] = param;
+    request[HDR_RESERVED] = 0;
+    request[HDR_PAGE_COUNT] = pages;
+    request[HDR_PAGE_INDEX] = page;
+    let [length_lo, length_hi] = plen.to_le_bytes();
+    request[HDR_LENGTH_LO] = length_lo;
+    request[HDR_LENGTH_HI] = length_hi;
 
     dev.send_feature_report(&request)
         .map_err(|e| TransportError::Hid(e.to_string()))?;
@@ -76,111 +81,127 @@ pub fn exchange(cmd: u8, param: u8, pages: u8, page: u8, plen: u16) -> Result<Ve
     thread::sleep(Duration::from_millis(50));
 
     let mut response = vec![0u8; PACKET_LEN];
-    response[0] = REPORT_ID;
+    response[HDR_REPORT_ID] = REPORT_ID;
     dev.get_feature_report(&mut response)
         .map_err(|e| TransportError::Hid(e.to_string()))?;
 
     Ok(response)
 }
 
+fn write_command(cmd: Command, param: u8, data: &[u8]) -> Result<()> {
+    let dev = open()?;
+    let mut request = vec![0u8; PACKET_LEN];
+    request[HDR_REPORT_ID] = REPORT_ID;
+    request[HDR_COMMAND] = cmd.write_byte();
+    request[HDR_PARAM] = param;
+    request[HDR_RESERVED] = 0;
+    request[HDR_PAGE_COUNT] = PAGE_COUNT_ONE;
+    request[HDR_PAGE_INDEX] = PAGE_INDEX_FIRST;
+    let plen = data.len() as u16;
+    let [length_lo, length_hi] = plen.to_le_bytes();
+    request[HDR_LENGTH_LO] = length_lo;
+    request[HDR_LENGTH_HI] = length_hi;
+    request[HEADER_LEN..HEADER_LEN + data.len()].copy_from_slice(data);
+
+    dev.send_feature_report(&request)
+        .map_err(|e| TransportError::Hid(e.to_string()))?;
+
+    thread::sleep(Duration::from_millis(50));
+
+    let mut response = vec![0u8; PACKET_LEN];
+    response[HDR_REPORT_ID] = REPORT_ID;
+    dev.get_feature_report(&mut response)
+        .map_err(|e| TransportError::Hid(e.to_string()))?;
+
+    Ok(())
+}
+
+fn body(report: &[u8], len: usize) -> Result<&[u8]> {
+    report
+        .get(HEADER_LEN..HEADER_LEN + len)
+        .ok_or(TransportError::InvalidReport)
+}
+
 pub fn read_matrix(layer: u8) -> Result<Vec<u8>> {
-    let report = exchange(0x03, layer, 1, 0, 512)?;
-    if report.len() < 8 + 512 {
-        return Err(TransportError::InvalidReport);
-    }
-    Ok(report[8..8 + 512].to_vec())
+    let report = exchange(
+        Command::Matrix,
+        layer,
+        PAGE_COUNT_ONE,
+        PAGE_INDEX_FIRST,
+        MATRIX_LEN as u16,
+    )?;
+    Ok(body(&report, MATRIX_LEN)?.to_vec())
 }
 
 pub fn read_led() -> Result<Vec<u8>> {
-    let report = exchange(0x04, 0, 1, 0, 128)?;
-    if report.len() < 8 + 128 {
-        return Err(TransportError::InvalidReport);
-    }
-    Ok(report[8..8 + 128].to_vec())
+    let report = exchange(
+        Command::Led,
+        PARAM_NONE,
+        PAGE_COUNT_ONE,
+        PAGE_INDEX_FIRST,
+        LED_BLOCK_LEN as u16,
+    )?;
+    Ok(body(&report, LED_BLOCK_LEN)?.to_vec())
 }
 
 pub fn read_rgb() -> Result<Vec<u8>> {
-    let report = exchange(0x0a, 0, 1, 0, 512)?;
-    if report.len() < 8 + 512 {
-        return Err(TransportError::InvalidReport);
-    }
-    Ok(report[8..8 + 512].to_vec())
+    let report = exchange(
+        Command::RgbTable,
+        PARAM_NONE,
+        PAGE_COUNT_ONE,
+        PAGE_INDEX_FIRST,
+        RGB_TABLE_LEN as u16,
+    )?;
+    Ok(body(&report, RGB_TABLE_LEN)?.to_vec())
+}
+
+/// Read the per-key colour table (`0x86`). The body is three 128-byte
+/// colour planes at offsets 0, 126 and 252.
+pub fn read_colour_groups() -> Result<Vec<u8>> {
+    let report = exchange(
+        Command::ColourGroup,
+        DEFAULT_COLOUR_GROUP,
+        PAGE_COUNT_ONE,
+        PAGE_INDEX_FIRST,
+        COLOUR_GROUP_BODY_LEN as u16,
+    )?;
+    Ok(body(&report, COLOUR_GROUP_BODY_LEN)?.to_vec())
+}
+
+pub fn is_connected() -> bool {
+    open().is_ok()
 }
 
 pub fn read_all_matrix() -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(2048);
-    for layer in 0..4 {
-        let data = read_matrix(layer)?;
-        out.extend_from_slice(&data);
+    let mut out = Vec::with_capacity(MATRIX_LEN * usize::from(MATRIX_LAYER_COUNT));
+    for layer in 0..MATRIX_LAYER_COUNT {
+        out.extend_from_slice(&read_matrix(layer)?);
     }
     Ok(out)
 }
 
 pub fn write_matrix(layer: u8, data: &[u8]) -> Result<()> {
-    if data.len() != 512 {
+    if data.len() != MATRIX_LEN {
         return Err(TransportError::InvalidReport);
     }
-    let dev = open()?;
-    let mut request = vec![0u8; PACKET_LEN];
-    request[0] = REPORT_ID;
-    request[1] = 0x03;
-    request[2] = layer;
-    request[3] = 0;
-    request[4] = 1;
-    request[5] = 0;
-    request[6] = 0x00;
-    request[7] = 0x02; // plen 512 little-endian
-    request[8..8 + data.len()].copy_from_slice(data);
-
-    dev.send_feature_report(&request)
-        .map_err(|e| TransportError::Hid(e.to_string()))?;
-
-    thread::sleep(Duration::from_millis(50));
-
-    let mut response = vec![0u8; PACKET_LEN];
-    response[0] = REPORT_ID;
-    dev.get_feature_report(&mut response)
-        .map_err(|e| TransportError::Hid(e.to_string()))?;
-
-    Ok(())
+    write_command(Command::Matrix, layer, data)
 }
 
 pub fn write_led(data: &[u8]) -> Result<()> {
-    if data.len() != 128 {
+    if data.len() != LED_BLOCK_LEN {
         return Err(TransportError::InvalidReport);
     }
-    let dev = open()?;
-    let mut request = vec![0u8; PACKET_LEN];
-    request[0] = REPORT_ID;
-    request[1] = 0x04;
-    request[2] = 0;
-    request[3] = 0;
-    request[4] = 1;
-    request[5] = 0;
-    request[6] = 0x80;
-    request[7] = 0x00;
-    request[8..8 + data.len()].copy_from_slice(data);
-
-    dev.send_feature_report(&request)
-        .map_err(|e| TransportError::Hid(e.to_string()))?;
-
-    thread::sleep(Duration::from_millis(50));
-
-    let mut response = vec![0u8; PACKET_LEN];
-    response[0] = REPORT_ID;
-    dev.get_feature_report(&mut response)
-        .map_err(|e| TransportError::Hid(e.to_string()))?;
-
-    Ok(())
+    write_command(Command::Led, PARAM_NONE, data)
 }
 
 pub fn write_all_matrix(data: &[u8]) -> Result<()> {
-    if data.len() != 2048 {
+    let expected = MATRIX_LEN * usize::from(MATRIX_LAYER_COUNT);
+    if data.len() != expected {
         return Err(TransportError::InvalidReport);
     }
-    for layer in 0..4u8 {
-        let start = usize::from(layer) * 512;
-        write_matrix(layer, &data[start..start + 512])?;
+    for layer in 0..MATRIX_LAYER_COUNT {
+        let start = usize::from(layer) * MATRIX_LEN;
+        write_matrix(layer, &data[start..start + MATRIX_LEN])?;
     }
     Ok(())
 }
@@ -268,6 +289,21 @@ pub const FACTORY_LED: [u8; 128] = [
     71, 4, 71, 4, 71, 4, 71, 4, 71, 4, 71, 7, 71, 7, 71, 7, 68, 7, 68, 7, 68, 7, 68, 7, 68, 7, 68,
     7, 68, 4, 4, 4, 4, 4, 52, 4, 4, 4, 4, 90, 165,
 ];
+
+/// LED block captured when the official app switches to per-key colour
+/// editing (`0x04` write immediately before the first `0x06` write,
+/// 2026-11-02 capture). Restore the previous block afterwards.
+pub const SELF_DEFINE_LED: [u8; LED_BLOCK_LEN] = [
+    0x00, 0x03, 0x03, 0x02, 0x00, 0x00, 0x04, 0x04, 0x07, 0x01, 0x15, 0x20, 0x02, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x04, 0x04, 0x0a, 0xff, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47,
+    0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47,
+    0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47,
+    0x04, 0x47, 0x07, 0x47, 0x07, 0x47, 0x07, 0x44, 0x07, 0x44, 0x07, 0x44, 0x07, 0x44, 0x07, 0x44,
+    0x07, 0x44, 0x07, 0x44, 0x04, 0x04, 0x04, 0x04, 0x04, 0x34, 0x04, 0x04, 0x04, 0x04, 0x5a, 0xa5,
+];
+
 pub const FACTORY_RGB: [u8; 512] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255,
     255, 255, 0, 255, 0, 255, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255,
@@ -292,39 +328,31 @@ pub const FACTORY_RGB: [u8; 512] = [
 ];
 
 pub fn write_rgb(data: &[u8]) -> Result<()> {
-    if data.len() != 512 {
+    if data.len() != RGB_TABLE_LEN {
         return Err(TransportError::InvalidReport);
     }
-    let dev = open()?;
-    let mut request = vec![0u8; PACKET_LEN];
-    request[0] = REPORT_ID;
-    request[1] = 0x0a;
-    request[2] = 0;
-    request[3] = 0;
-    request[4] = 1;
-    request[5] = 0;
-    request[6] = 0x00;
-    request[7] = 0x02; // plen 512 little-endian
-    request[8..8 + data.len()].copy_from_slice(data);
+    write_command(Command::RgbTable, PARAM_NONE, data)
+}
 
-    dev.send_feature_report(&request)
-        .map_err(|e| TransportError::Hid(e.to_string()))?;
-
-    std::thread::sleep(std::time::Duration::from_millis(50));
-
-    let mut response = vec![0u8; PACKET_LEN];
-    response[0] = REPORT_ID;
-    dev.get_feature_report(&mut response)
-        .map_err(|e| TransportError::Hid(e.to_string()))?;
-
-    Ok(())
+/// Write the per-key colour table (`0x06`). The body is three 128-byte
+/// colour planes at offsets 0, 126 and 252; only slots 0..=95 are used.
+pub fn write_colour_groups(data: &[u8]) -> Result<()> {
+    if data.len() != COLOUR_GROUP_BODY_LEN {
+        return Err(TransportError::InvalidReport);
+    }
+    write_command(Command::ColourGroup, DEFAULT_COLOUR_GROUP, data)
 }
 
 pub fn reset_to_factory() -> Result<()> {
-    write_matrix(0, &FACTORY_LAYER0)?;
-    write_matrix(1, &FACTORY_LAYER1)?;
-    write_matrix(2, &FACTORY_LAYER2)?;
-    write_matrix(3, &FACTORY_LAYER3)?;
+    let layers = [
+        &FACTORY_LAYER0,
+        &FACTORY_LAYER1,
+        &FACTORY_LAYER2,
+        &FACTORY_LAYER3,
+    ];
+    for (layer, data) in layers.into_iter().enumerate() {
+        write_matrix(layer as u8, &data[..])?;
+    }
     write_led(&FACTORY_LED)?;
     write_rgb(&FACTORY_RGB)?;
     Ok(())
@@ -332,12 +360,18 @@ pub fn reset_to_factory() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{TransportError, write_all_matrix};
+    use super::super::protocol::{
+        LED_EFFECT_ID_OFFSET, LED_EFFECT_SELF_DEFINE, LED_MARKER, LED_MARKER_OFFSET,
+    };
+    use super::{
+        COLOUR_GROUP_BODY_LEN, MATRIX_LEN, SELF_DEFINE_LED, TransportError, write_all_matrix,
+        write_colour_groups,
+    };
 
     #[test]
     fn write_all_matrix_rejects_a_single_layer() {
         assert!(matches!(
-            write_all_matrix(&[0u8; 512]),
+            write_all_matrix(&[0u8; MATRIX_LEN]),
             Err(TransportError::InvalidReport)
         ));
     }
@@ -348,5 +382,22 @@ mod tests {
             write_all_matrix(&[0u8; 1000]),
             Err(TransportError::InvalidReport)
         ));
+    }
+
+    #[test]
+    fn colour_group_writer_rejects_wrong_length() {
+        assert!(matches!(
+            write_colour_groups(&[0u8; COLOUR_GROUP_BODY_LEN - 1]),
+            Err(TransportError::InvalidReport)
+        ));
+    }
+
+    #[test]
+    fn self_define_payload_has_the_expected_marker_and_effect() {
+        assert_eq!(
+            SELF_DEFINE_LED[LED_EFFECT_ID_OFFSET],
+            LED_EFFECT_SELF_DEFINE
+        );
+        assert_eq!(&SELF_DEFINE_LED[LED_MARKER_OFFSET..], &LED_MARKER);
     }
 }
