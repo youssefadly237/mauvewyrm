@@ -90,7 +90,8 @@ pub enum Command {
     Macro,
     /// `0x06`: per-key colour table (three colour planes).
     ColourGroup,
-    /// `0x08`: 7-byte screen parameter write.
+    /// `0x08`: 7-byte screen parameter write, or a music colour frame
+    /// ([`MUSIC_FRAME_LEN`] bytes).
     ScreenParam,
     /// `0x0A`: light-bar RGB table.
     RgbTable,
@@ -308,6 +309,15 @@ pub const SCREEN_PARAM_LEN: usize = 7;
 
 /// `0x0D` GIF metadata payload length.
 pub const GIF_METADATA_LEN: usize = 5;
+
+/// Key slots in one music colour frame.
+pub const MUSIC_SLOT_COUNT: usize = 126;
+
+/// Music colour frame (`0x08`) payload length: one RGB triplet per slot.
+pub const MUSIC_FRAME_LEN: usize = MUSIC_SLOT_COUNT * RGB_TRIPLET_LEN;
+
+/// Named music modes streamed as colour frames.
+pub const MUSIC_MODE_COUNT: usize = 10;
 
 #[cfg(test)]
 mod tests {
