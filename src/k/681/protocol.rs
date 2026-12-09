@@ -7,19 +7,19 @@
 //!
 //! ## Command map
 //!
-//! | Byte   | Read   | Name                      | Meaning                                             |
-//! | ----   | ----   | ----                      | -------                                             |
-//! | `0x03` | `0x83` | [`Command::Matrix`]       | key matrix, one layer per transfer                  |
-//! | `0x04` | `0x84` | [`Command::Led`]          | LED/effect configuration block                      |
-//! | `0x05` | `0x85` | [`Command::Macro`]        | macro bank                                          |
-//! | `0x06` | `0x86` | [`Command::ColourGroup`]  | per-key colour table (official `SetGame`/`GetGame`) |
-//! | `0x08` | `0x88` | [`Command::ScreenParam`]  | small screen parameter write                        |
-//! | `0x0A` | `0x8A` | [`Command::RgbTable`]     | light-bar RGB table                                 |
-//! | `0x0B` | -      | [`Command::ScreenGif`]    | screen/GIF parameter                                |
-//! | `0x0C` | -      | [`Command::ScreenUpload`] | paged screen/GIF upload                             |
-//! | `0x0D` | -      | [`Command::GifMeta`]      | GIF frame metadata                                  |
-//! | `0x0E` | -      | [`Command::ScreenParam2`] | second small screen parameter                       |
-//! | `0x82` | -      | [`PASSWORD_READ`]         | device password (read-only)                         |
+//! | Byte   | Read   | Name                      | Meaning                            |
+//! | ----   | ----   | ----                      | -------                            |
+//! | `0x03` | `0x83` | [`Command::Matrix`]       | key matrix, one layer per transfer |
+//! | `0x04` | `0x84` | [`Command::Led`]          | LED/effect configuration block     |
+//! | `0x05` | `0x85` | [`Command::Macro`]        | macro bank                         |
+//! | `0x06` | `0x86` | [`Command::ColourGroup`]  | per-key colour table               |
+//! | `0x08` | `0x88` | [`Command::ScreenParam`]  | small screen parameter write       |
+//! | `0x0A` | `0x8A` | [`Command::RgbTable`]     | light-bar RGB table                |
+//! | `0x0B` | -      | [`Command::ScreenGif`]    | screen/GIF parameter               |
+//! | `0x0C` | -      | [`Command::ScreenUpload`] | paged screen/GIF upload            |
+//! | `0x0D` | -      | [`Command::GifMeta`]      | GIF frame metadata                 |
+//! | `0x0E` | -      | [`Command::ScreenParam2`] | second small screen parameter      |
+//! | `0x82` | -      | [`PASSWORD_READ`]         | device password (read-only)        |
 //!
 //! **Do not confuse the command byte `0x06` with the HID report id
 //! [`REPORT_ID`] (also 6).** Every command is carried inside report 6.
@@ -172,29 +172,75 @@ pub const LED_START_GP_OFFSET: usize = 0x0b;
 /// Sensitivity / tap value (`body[0x16]`).
 pub const LED_SENSITIVITY_OFFSET: usize = 0x16;
 
-/// First two-byte per-LED entry (`body[0x3A..0x7D]`).
-pub const LED_PER_KEY_ENTRY_OFFSET: usize = 0x3a;
+/// First two-byte effect-parameter entry (`body[0x3A..0x7D]`).
+pub const LED_EFFECT_PARAM_OFFSET: usize = 0x3a;
 
-/// Size of one per-LED entry: `[speed, (colour & 0xF) | (brightness << 4)]`.
-pub const LED_PER_KEY_ENTRY_LEN: usize = 2;
+/// Size of one effect-parameter entry:
+/// `[brightness, (speed << 4) | colour]`.
+pub const LED_EFFECT_PARAM_LEN: usize = 2;
 
-/// Number of per-LED entries (`34`).
-pub const LED_PER_KEY_ENTRY_COUNT: usize = 34;
+/// Number of two-byte entries in the `0x3A..0x7D` region (`34`).
+///
+/// Only the first [`LED_EFFECT_SLOT_COUNT`] entries are standard-effect
+/// parameter slots; the rest hold other state.
+pub const LED_EFFECT_PARAM_COUNT: usize = 34;
 
-/// Low nibble of the second per-LED byte is the colour index.
+/// Number of standard effects with a per-effect slot (`0x01..0x12`).
+pub const LED_EFFECT_SLOT_COUNT: usize = 18;
+
+/// Low nibble of the second effect-parameter byte is the colour index.
+///
+/// Values `0..=6` select that triplet of the slot's RGB-table record;
+/// `7` uses all seven triplets of the record.
 pub const LED_COLOUR_INDEX_MASK: u8 = 0x0f;
 
-/// High nibble of the second per-LED byte is brightness.
-pub const LED_BRIGHTNESS_SHIFT: u8 = 4;
+/// High nibble of the second effect-parameter byte is speed.
+pub const LED_SPEED_SHIFT: u8 = 4;
 
-/// Effect ids observed in official-app captures.
+/// Self-define brightness is the low nibble of `body[0x75]`; Self-define has
+/// no per-effect slot.
+pub const LED_SELF_DEFINE_BRIGHTNESS_OFFSET: usize = 0x75;
+
+/// Mask for the self-define brightness nibble.
+pub const LED_SELF_DEFINE_BRIGHTNESS_MASK: u8 = 0x0f;
+
+/// Effect ids used by the LED block.
+pub const LED_EFFECT_OFF: u8 = 0x00;
 pub const LED_EFFECT_FIXED_ON: u8 = 0x01;
-pub const LED_EFFECT_UNKNOWN_09: u8 = 0x09;
-pub const LED_EFFECT_AUDIO_DANCE_SOFT: u8 = 0x0b;
+pub const LED_EFFECT_SHADOW_DISAPPEAR: u8 = 0x09;
+pub const LED_EFFECT_NEON_STREAM: u8 = 0x0b;
+pub const LED_EFFECT_ROTATING_STORM: u8 = 0x12;
 pub const LED_EFFECT_SELF_DEFINE: u8 = 0x15;
+
+/// Offset of the two-byte slot for a standard effect id.
+///
+/// Standard effects `0x01..=0x12` map to slots `0..=17` at
+/// `0x3A + 2 * (effect_id - 1)`. Self-define (`0x15`) and OFF (`0x00`) have
+/// no effect slot; Self-define brightness lives at
+/// [`LED_SELF_DEFINE_BRIGHTNESS_OFFSET`].
+pub const fn led_effect_slot_offset(effect_id: u8) -> Option<usize> {
+    if effect_id >= LED_EFFECT_FIXED_ON && effect_id <= LED_EFFECT_ROTATING_STORM {
+        Some(LED_EFFECT_PARAM_OFFSET + LED_EFFECT_PARAM_LEN * (effect_id as usize - 1))
+    } else {
+        None
+    }
+}
 
 /// Colour group used by the per-key editor.
 pub const DEFAULT_COLOUR_GROUP: u8 = 0;
+
+/// LED block for per-key colour editing: write it before the first `0x06`
+/// write, then restore the previous block.
+pub const SELF_DEFINE_LED: [u8; LED_BLOCK_LEN] = [
+    0x00, 0x03, 0x03, 0x02, 0x00, 0x00, 0x04, 0x04, 0x07, 0x01, 0x15, 0x20, 0x02, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x04, 0x04, 0x0a, 0xff, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47,
+    0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47,
+    0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47,
+    0x04, 0x47, 0x07, 0x47, 0x07, 0x47, 0x07, 0x44, 0x07, 0x44, 0x07, 0x44, 0x07, 0x44, 0x07, 0x44,
+    0x07, 0x44, 0x07, 0x44, 0x04, 0x04, 0x04, 0x04, 0x04, 0x34, 0x04, 0x04, 0x04, 0x04, 0x5a, 0xa5,
+];
 
 // ---------------------------------------------------------------------------
 // Per-key colour table (`0x06` / `0x86`)
@@ -203,7 +249,7 @@ pub const DEFAULT_COLOUR_GROUP: u8 = 0;
 /// Body length: three colour planes of 128 bytes each, with a 126-byte stride.
 pub const COLOUR_GROUP_BODY_LEN: usize = 384;
 
-/// Byte stride between colour planes (`0x3f * 2` in the decompiled app).
+/// Byte stride between colour planes (`0x3f * 2`).
 pub const COLOUR_GROUP_PLANE_STRIDE: usize = 126;
 
 /// Logical plane length. Adjacent planes overlap by two bytes.
@@ -227,11 +273,15 @@ pub const RGB_TABLE_LEN: usize = 512;
 /// One RGB-table record: seven RGB triplets.
 pub const RGB_RECORD_LEN: usize = 21;
 
-/// Records in the table: one zero header plus one per light-bar LED.
+/// Fixed table capacity in records: one zero header plus 23 record slots.
 pub const RGB_RECORDS: usize = 24;
 
-/// Light-bar LEDs (records minus the header).
-pub const RGB_LED_COUNT: usize = RGB_RECORDS - 1;
+/// Records with non-zero colours in a K681 readback, after the zero header.
+///
+/// The table is fixed at [`RGB_RECORDS`] records; records past the populated
+/// ones read back as zero. Writes preserve the readback table and modify
+/// individual triplets in place.
+pub const RGB_LED_COUNT: usize = 13;
 
 /// RGB triplets per record.
 pub const RGB_TRIPLETS_PER_RECORD: usize = 7;
@@ -246,7 +296,7 @@ pub const RGB_TRIPLET_LEN: usize = 3;
 /// Maximum macro blob size, split into 512-byte pages.
 pub const MACRO_MAX_LEN: usize = 0x2800;
 
-/// Maximum number of macro assignments walked by the official client.
+/// Maximum number of macro assignments in a macro blob.
 pub const MACRO_ASSIGNMENT_LIMIT: usize = 0x90;
 
 // ---------------------------------------------------------------------------
@@ -258,3 +308,32 @@ pub const SCREEN_PARAM_LEN: usize = 7;
 
 /// `0x0D` GIF metadata payload length.
 pub const GIF_METADATA_LEN: usize = 5;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standard_effect_slots_are_contiguous_and_cover_0x01_to_0x12() {
+        assert_eq!(LED_EFFECT_SLOT_COUNT, 18);
+        for (slot, effect_id) in (LED_EFFECT_FIXED_ON..=LED_EFFECT_ROTATING_STORM).enumerate() {
+            assert_eq!(
+                led_effect_slot_offset(effect_id),
+                Some(LED_EFFECT_PARAM_OFFSET + LED_EFFECT_PARAM_LEN * slot)
+            );
+        }
+        assert_eq!(led_effect_slot_offset(LED_EFFECT_FIXED_ON), Some(0x3a));
+        assert_eq!(
+            led_effect_slot_offset(LED_EFFECT_ROTATING_STORM),
+            Some(0x5c)
+        );
+    }
+
+    #[test]
+    fn special_modes_have_no_effect_slot() {
+        assert_eq!(led_effect_slot_offset(LED_EFFECT_OFF), None);
+        assert_eq!(led_effect_slot_offset(LED_EFFECT_SELF_DEFINE), None);
+        assert_eq!(led_effect_slot_offset(0x13), None);
+        assert_eq!(led_effect_slot_offset(0xff), None);
+    }
+}

@@ -3,8 +3,8 @@
 //!
 //! The transport is deliberately stateless: each operation opens interface 1 by
 //! VID/PID, sends the 520-byte feature report, and closes the handle again.
-//! This mirrors the reverse-engineered Python probe and keeps the blocking I/O
-//! easy to move onto a background executor from the GPUI layer.
+//! The blocking I/O stays easy to move onto a background executor from the
+//! GPUI layer.
 
 use super::protocol::{
     COLOUR_GROUP_BODY_LEN, CONFIG_INTERFACE_NUMBER, Command, DEFAULT_COLOUR_GROUP, HDR_COMMAND,
@@ -77,7 +77,7 @@ pub fn exchange(cmd: Command, param: u8, pages: u8, page: u8, plen: u16) -> Resu
     dev.send_feature_report(&request)
         .map_err(|e| TransportError::Hid(e.to_string()))?;
 
-    // Give the firmware time to answer, like the Python probe.
+    // Give the firmware time to answer.
     thread::sleep(Duration::from_millis(50));
 
     let mut response = vec![0u8; PACKET_LEN];
@@ -290,20 +290,6 @@ pub const FACTORY_LED: [u8; 128] = [
     7, 68, 4, 4, 4, 4, 4, 52, 4, 4, 4, 4, 90, 165,
 ];
 
-/// LED block captured when the official app switches to per-key colour
-/// editing (`0x04` write immediately before the first `0x06` write,
-/// 2026-11-02 capture). Restore the previous block afterwards.
-pub const SELF_DEFINE_LED: [u8; LED_BLOCK_LEN] = [
-    0x00, 0x03, 0x03, 0x02, 0x00, 0x00, 0x04, 0x04, 0x07, 0x01, 0x15, 0x20, 0x02, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x01, 0x00, 0x04, 0x04, 0x0a, 0xff, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47,
-    0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47,
-    0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47,
-    0x04, 0x47, 0x07, 0x47, 0x07, 0x47, 0x07, 0x44, 0x07, 0x44, 0x07, 0x44, 0x07, 0x44, 0x07, 0x44,
-    0x07, 0x44, 0x07, 0x44, 0x04, 0x04, 0x04, 0x04, 0x04, 0x34, 0x04, 0x04, 0x04, 0x04, 0x5a, 0xa5,
-];
-
 pub const FACTORY_RGB: [u8; 512] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255,
     255, 255, 0, 255, 0, 255, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255,
@@ -362,10 +348,10 @@ pub fn reset_to_factory() -> Result<()> {
 mod tests {
     use super::super::protocol::{
         LED_EFFECT_ID_OFFSET, LED_EFFECT_SELF_DEFINE, LED_MARKER, LED_MARKER_OFFSET,
+        SELF_DEFINE_LED,
     };
     use super::{
-        COLOUR_GROUP_BODY_LEN, MATRIX_LEN, SELF_DEFINE_LED, TransportError, write_all_matrix,
-        write_colour_groups,
+        COLOUR_GROUP_BODY_LEN, MATRIX_LEN, TransportError, write_all_matrix, write_colour_groups,
     };
 
     #[test]
