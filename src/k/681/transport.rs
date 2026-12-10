@@ -9,8 +9,9 @@
 use super::protocol::{
     COLOUR_GROUP_BODY_LEN, CONFIG_INTERFACE_NUMBER, Command, DEFAULT_COLOUR_GROUP, HDR_COMMAND,
     HDR_LENGTH_HI, HDR_LENGTH_LO, HDR_PAGE_COUNT, HDR_PAGE_INDEX, HDR_PARAM, HDR_REPORT_ID,
-    HDR_RESERVED, HEADER_LEN, LED_BLOCK_LEN, MATRIX_LAYER_COUNT, MATRIX_LEN, PACKET_LEN,
-    PAGE_COUNT_ONE, PAGE_INDEX_FIRST, PARAM_NONE, PRODUCT_ID, REPORT_ID, RGB_TABLE_LEN, VENDOR_ID,
+    HDR_RESERVED, HEADER_LEN, LED_BLOCK_LEN, MATRIX_LAYER_COUNT, MATRIX_LEN, MUSIC_FRAME_LEN,
+    PACKET_LEN, PAGE_COUNT_ONE, PAGE_INDEX_FIRST, PARAM_NONE, PRODUCT_ID, REPORT_ID, RGB_TABLE_LEN,
+    VENDOR_ID,
 };
 use hidapi::HidApi;
 use std::thread;
@@ -329,6 +330,14 @@ pub fn write_colour_groups(data: &[u8]) -> Result<()> {
     write_command(Command::ColourGroup, DEFAULT_COLOUR_GROUP, data)
 }
 
+/// Write one music colour frame (`0x08`): one RGB triplet per key slot.
+pub fn write_music_frame(data: &[u8]) -> Result<()> {
+    if data.len() != MUSIC_FRAME_LEN {
+        return Err(TransportError::InvalidReport);
+    }
+    write_command(Command::ScreenParam, PARAM_NONE, data)
+}
+
 pub fn reset_to_factory() -> Result<()> {
     let layers = [
         &FACTORY_LAYER0,
@@ -348,10 +357,11 @@ pub fn reset_to_factory() -> Result<()> {
 mod tests {
     use super::super::protocol::{
         LED_EFFECT_ID_OFFSET, LED_EFFECT_SELF_DEFINE, LED_MARKER, LED_MARKER_OFFSET,
-        SELF_DEFINE_LED,
+        MUSIC_FRAME_LEN, SELF_DEFINE_LED,
     };
     use super::{
         COLOUR_GROUP_BODY_LEN, MATRIX_LEN, TransportError, write_all_matrix, write_colour_groups,
+        write_music_frame,
     };
 
     #[test]
@@ -374,6 +384,18 @@ mod tests {
     fn colour_group_writer_rejects_wrong_length() {
         assert!(matches!(
             write_colour_groups(&[0u8; COLOUR_GROUP_BODY_LEN - 1]),
+            Err(TransportError::InvalidReport)
+        ));
+    }
+
+    #[test]
+    fn music_frame_writer_rejects_wrong_length() {
+        assert!(matches!(
+            write_music_frame(&[0u8; MUSIC_FRAME_LEN - 1]),
+            Err(TransportError::InvalidReport)
+        ));
+        assert!(matches!(
+            write_music_frame(&[0u8; MUSIC_FRAME_LEN + 1]),
             Err(TransportError::InvalidReport)
         ));
     }
