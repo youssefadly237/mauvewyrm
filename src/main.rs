@@ -1,5 +1,7 @@
 mod k;
 mod m;
+mod theme;
+mod ui;
 
 use gpui::prelude::*;
 use gpui::{
@@ -20,6 +22,7 @@ enum DeviceTab {
     Macros,
     Rgb,
     Effects,
+    Music,
     Settings,
 }
 
@@ -32,6 +35,7 @@ impl DeviceKind {
                 DeviceTab::Macros,
                 DeviceTab::Rgb,
                 DeviceTab::Effects,
+                DeviceTab::Music,
                 DeviceTab::Settings,
             ],
             DeviceKind::M725 => &[
@@ -51,6 +55,7 @@ fn tab_label(tab: DeviceTab) -> &'static str {
         DeviceTab::Macros => "Macros",
         DeviceTab::Rgb => "RGB",
         DeviceTab::Effects => "Effects",
+        DeviceTab::Music => "Music",
         DeviceTab::Settings => "Settings",
     }
 }
@@ -74,6 +79,16 @@ struct Workspace {
     profiles: Vec<Profile>,
     selected_profile: Option<usize>,
     status: String,
+    music_mode: u8,
+    music_gain_index: u8,
+    music_smoothness: u8,
+    music_color: [u8; 3],
+    music_colorful: bool,
+    music_sink: Option<String>,
+    music_sink_open: bool,
+    music_streamer: Option<k::k681::music::streamer::MusicStreamer>,
+    music_preview: Option<[u8; k::k681::protocol::MUSIC_FRAME_LEN]>,
+    music_levels: [u16; 23],
 }
 
 impl Workspace {
@@ -87,6 +102,16 @@ impl Workspace {
             profiles,
             selected_profile,
             status: "Idle".to_string(),
+            music_mode: 0,
+            music_gain_index: 5,
+            music_smoothness: k::k681::music::engine::SMOOTHNESS_DEFAULT,
+            music_color: [0, 255, 0],
+            music_colorful: false,
+            music_sink: None,
+            music_sink_open: false,
+            music_streamer: None,
+            music_preview: None,
+            music_levels: [0; 23],
         }
     }
 
@@ -131,6 +156,48 @@ impl Workspace {
             let _ = std::fs::write(path, json);
         }
     }
+
+    fn music_config(&self) -> k::k681::music::streamer::StreamConfig {
+        k::k681::music::streamer::StreamConfig {
+            mode: self.music_mode,
+            base_color: self.music_color,
+            colorful: self.music_colorful,
+            gain_index: self.music_gain_index,
+            smoothness: self.music_smoothness,
+            sink: self.music_sink.clone(),
+        }
+    }
+
+    fn start_music(&mut self) {
+        if self.music_streamer.is_some() {
+            return;
+        }
+        match k::k681::music::streamer::MusicStreamer::start(self.music_config()) {
+            Ok(streamer) => {
+                self.music_streamer = Some(streamer);
+                self.status = "Music streaming".to_string();
+            }
+            Err(e) => {
+                self.status = format!("Music error: {e}");
+            }
+        }
+    }
+
+    fn stop_music(&mut self) {
+        if let Some(streamer) = self.music_streamer.take() {
+            streamer.stop();
+            self.music_preview = None;
+            self.music_levels = [0; 23];
+            self.status = "Music stopped".to_string();
+        }
+    }
+
+    /// Push current music settings to a running streamer (live apply).
+    fn push_music_config(&self) {
+        if let Some(streamer) = &self.music_streamer {
+            streamer.update_config(self.music_config());
+        }
+    }
 }
 
 struct RootView {
@@ -158,6 +225,33 @@ impl RootView {
         });
         let sub = cx.observe(&workspace, |_, _, cx| cx.notify());
         sub.detach();
+        // Poll the music streamer so the preview and level meter track
+        // the frames being sent to the keyboard.
+        let workspace_bg = workspace.clone();
+        cx.spawn(move |_this, cx: &mut gpui::AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(62))
+                        .await;
+                    workspace_bg.update(&mut cx, |ws, cx| {
+                        let snapshot = ws
+                            .music_streamer
+                            .as_ref()
+                            .map(|s| (s.latest_frame(), s.latest_bands()));
+                        if let Some((frame, bands)) = snapshot
+                            && (ws.music_preview != Some(frame) || ws.music_levels != bands)
+                        {
+                            ws.music_preview = Some(frame);
+                            ws.music_levels = bands;
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
         Self {
             workspace,
             sidebar,
@@ -173,11 +267,26 @@ impl Render for RootView {
         let active_device = ws.active_device;
         let active_tab = ws.active_tab;
         let status = ws.status.clone();
+        let music_state = MusicPanelState {
+            mode: ws.music_mode,
+            gain_index: ws.music_gain_index,
+            smoothness: ws.music_smoothness,
+            color: ws.music_color,
+            colorful: ws.music_colorful,
+            sink: ws.music_sink.clone(),
+            sink_open: ws.music_sink_open,
+            running: ws.music_streamer.as_ref().is_some_and(|s| s.is_running()),
+            levels: ws.music_levels,
+        };
+        let preview_colors: Vec<u8> = ws
+            .music_preview
+            .map(|frame| frame.to_vec())
+            .unwrap_or_default();
 
         let available_w_raw: f32 = window.bounds().size.width.into();
         let mut available_w = available_w_raw;
         if sidebar_open {
-            available_w -= 220.0;
+            available_w -= theme::SIDEBAR_WIDTH;
         }
         let available_w = (available_w - 48.0).max(320.0);
         let scale = (available_w / k::k681::layout::CANVAS_W).clamp(0.55, 2.2);
@@ -186,25 +295,25 @@ impl Render for RootView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(gpui::rgb(0x101014))
-            .text_color(gpui::rgb(0xe0e0e0))
+            .bg(theme::COLOR_BG)
+            .text_color(theme::COLOR_TEXT)
             .child(
                 gpui::div()
-                    .h(px(48.))
+                    .h(px(theme::HEADER_HEIGHT))
                     .px_4()
                     .flex()
                     .items_center()
                     .gap_3()
-                    .bg(gpui::rgb(0x18181c))
+                    .bg(theme::COLOR_BG_HEADER)
                     .border_b_1()
-                    .border_color(gpui::rgb(0x2a2a2e))
+                    .border_color(theme::COLOR_BORDER)
                     .child(
                         gpui::div()
                             .id(SharedString::from("hamburger"))
                             .px_2()
                             .py_1()
                             .rounded_sm()
-                            .bg(gpui::rgb(0x2a2a3a))
+                            .bg(theme::COLOR_BG_RAISED)
                             .cursor_pointer()
                             .child("☰")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -238,7 +347,10 @@ impl Render for RootView {
                                             DeviceKind::K681 => gpui::div()
                                                 .flex()
                                                 .justify_center()
-                                                .child(KeyboardPreview { scale })
+                                                .child(KeyboardPreview {
+                                                    scale,
+                                                    colors: preview_colors.clone(),
+                                                })
                                                 .into_any_element(),
                                             DeviceKind::M725 => gpui::div()
                                                 .child("Mouse support is deferred.")
@@ -256,6 +368,10 @@ impl Render for RootView {
                                         DeviceTab::Effects => gpui::div()
                                             .child("Effects and advanced settings (coming soon).")
                                             .into_any_element(),
+                                        DeviceTab::Music => {
+                                            music_panel(self.workspace.clone(), music_state)
+                                                .into_any_element()
+                                        }
                                         DeviceTab::Settings => gpui::div()
                                             .flex()
                                             .flex_col()
@@ -268,7 +384,7 @@ impl Render for RootView {
                                                     .px_3()
                                                     .py_1()
                                                     .rounded_sm()
-                                                    .bg(gpui::rgb(0x2a2a3a))
+                                                    .bg(theme::COLOR_BG_RAISED)
                                                     .cursor_pointer()
                                                     .child("Probe device")
                                                     .on_click(cx.listener(
@@ -308,7 +424,7 @@ impl Render for RootView {
                                             .child(
                                                 gpui::div()
                                                     .text_sm()
-                                                    .text_color(gpui::rgb(0x808090))
+                                                    .text_color(theme::COLOR_TEXT_MUTED)
                                                     .child("Diagnostic output"),
                                             )
                                             .child(
@@ -319,14 +435,14 @@ impl Render for RootView {
                                                     .child(
                                                         gpui::div()
                                                             .flex_1()
-                                                            .bg(gpui::rgb(0x0a0a0f))
+                                                            .bg(theme::COLOR_BG_INSET)
                                                             .border_1()
-                                                            .border_color(gpui::rgb(0x2a2a2e))
+                                                            .border_color(theme::COLOR_BORDER)
                                                             .rounded_sm()
                                                             .px_2()
                                                             .py_1()
                                                             .font_family("monospace")
-                                                            .text_color(gpui::rgb(0xd0d0e0))
+                                                            .text_color(theme::COLOR_TEXT_DIM)
                                                             .overflow_hidden()
                                                             .child(status.clone()),
                                                     )
@@ -336,7 +452,7 @@ impl Render for RootView {
                                                             .px_2()
                                                             .py_1()
                                                             .rounded_sm()
-                                                            .bg(gpui::rgb(0x2a2a3a))
+                                                            .bg(theme::COLOR_BG_RAISED)
                                                             .cursor_pointer()
                                                             .text_xs()
                                                             .child("Copy")
@@ -401,25 +517,27 @@ impl Render for Sidebar {
                             });
                         }));
                     if is_selected {
-                        base.bg(gpui::rgb(0x3a5a8a)).text_color(gpui::rgb(0xffffff))
+                        base.bg(theme::COLOR_BG_ACTIVE)
+                            .text_color(theme::COLOR_TEXT_ACTIVE)
                     } else {
-                        base.bg(gpui::rgb(0x202030)).text_color(gpui::rgb(0xc0c0d0))
+                        base.bg(theme::COLOR_BG_RAISED_ALT)
+                            .text_color(theme::COLOR_TEXT_FAINT)
                     }
                 }));
 
         gpui::div()
-            .w(px(220.))
+            .w(px(theme::SIDEBAR_WIDTH))
             .flex()
             .flex_col()
             .gap_3()
             .p_3()
-            .bg(gpui::rgb(0x14141a))
+            .bg(theme::COLOR_BG_SIDEBAR)
             .border_r_1()
-            .border_color(gpui::rgb(0x2a2a2e))
+            .border_color(theme::COLOR_BORDER)
             .child(
                 gpui::div()
                     .text_sm()
-                    .text_color(gpui::rgb(0x808090))
+                    .text_color(theme::COLOR_TEXT_MUTED)
                     .child("Devices"),
             )
             .child(
@@ -441,7 +559,7 @@ impl Render for Sidebar {
             .child(
                 gpui::div()
                     .text_sm()
-                    .text_color(gpui::rgb(0x808090))
+                    .text_color(theme::COLOR_TEXT_MUTED)
                     .child("Profiles"),
             )
             .child(profile_rows.into_any_element())
@@ -455,7 +573,7 @@ impl Render for Sidebar {
                             .px_3()
                             .py_1()
                             .rounded_sm()
-                            .bg(gpui::rgb(0x2a2a3a))
+                            .bg(theme::COLOR_BG_RAISED)
                             .cursor_pointer()
                             .child("+ New")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -481,7 +599,7 @@ impl Render for Sidebar {
                             .px_3()
                             .py_1()
                             .rounded_sm()
-                            .bg(gpui::rgb(0x2a2a3a))
+                            .bg(theme::COLOR_BG_RAISED)
                             .cursor_pointer()
                             .child("Delete")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -519,9 +637,9 @@ impl Render for TabBar {
             .gap_1()
             .px_3()
             .py_2()
-            .bg(gpui::rgb(0x16161a))
+            .bg(theme::COLOR_BG_TABBAR)
             .border_b_1()
-            .border_color(gpui::rgb(0x2a2a2e))
+            .border_color(theme::COLOR_BORDER)
             .children(active_device.tabs().iter().map(|tab| {
                 let active = active_tab == *tab;
                 let workspace = self.workspace.clone();
@@ -533,9 +651,9 @@ impl Render for TabBar {
                     .rounded_sm()
                     .cursor_pointer()
                     .bg(if active {
-                        gpui::rgb(0x3a5a8a)
+                        theme::COLOR_BG_ACTIVE
                     } else {
-                        gpui::rgb(0x2a2a3a)
+                        theme::COLOR_BG_RAISED
                     })
                     .child(label)
                     .on_click(move |_event, _window, cx| {
@@ -551,6 +669,8 @@ impl Render for TabBar {
 #[derive(Clone, Debug, PartialEq, IntoElement)]
 struct KeyboardPreview {
     scale: f32,
+    /// Live music frame (`378` bytes, empty when not streaming).
+    colors: Vec<u8>,
 }
 
 impl RenderOnce for KeyboardPreview {
@@ -562,15 +682,38 @@ impl RenderOnce for KeyboardPreview {
             .relative()
             .w(gpui::px(CANVAS_W * scale))
             .h(gpui::px(CANVAS_H * scale))
-            .bg(gpui::rgb(0x0a0a0f))
+            .bg(theme::COLOR_BG_INSET)
             .border_1()
-            .border_color(gpui::rgb(0x2a2a2e))
+            .border_color(theme::COLOR_BORDER)
             .rounded_sm()
             .overflow_hidden();
 
         for key in KEYS {
             let font_size = (if key.w < 32.0 { 8.0 } else { 10.0 }) * scale;
             let label = key.label;
+            let slot = key.slot as usize;
+            let lit = self.colors.len() == k::k681::protocol::MUSIC_FRAME_LEN
+                && slot * 3 + 2 < self.colors.len();
+            let (bg, fg) = if lit {
+                let r = self.colors[slot * 3] as u32;
+                let g = self.colors[slot * 3 + 1] as u32;
+                let b = self.colors[slot * 3 + 2] as u32;
+                if r | g | b > 0 {
+                    let luminance = (r + g + b) / 3;
+                    (
+                        gpui::rgb((r << 16) | (g << 8) | b),
+                        if luminance > 140 {
+                            theme::COLOR_BG
+                        } else {
+                            theme::COLOR_TEXT_ACTIVE
+                        },
+                    )
+                } else {
+                    (theme::COLOR_BG_RAISED, theme::COLOR_TEXT_DIM)
+                }
+            } else {
+                (theme::COLOR_BG_RAISED, theme::COLOR_TEXT_DIM)
+            };
             let glyph = match label {
                 "Up" => "▲",
                 "Down" => "▼",
@@ -588,10 +731,10 @@ impl RenderOnce for KeyboardPreview {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(gpui::rgb(0x2a2a3a))
-                    .text_color(gpui::rgb(0xd0d0e0))
+                    .bg(bg)
+                    .text_color(fg)
                     .border_1()
-                    .border_color(gpui::rgb(0x3a3a4a))
+                    .border_color(theme::COLOR_BORDER_RAISED)
                     .rounded_sm()
                     .text_size(gpui::px(font_size))
                     .overflow_hidden()
@@ -610,10 +753,10 @@ impl RenderOnce for KeyboardPreview {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(gpui::rgb(0x3a3a4a))
-                .text_color(gpui::rgb(0xf0f0f0))
+                .bg(theme::COLOR_BORDER_RAISED)
+                .text_color(theme::COLOR_TEXT_KNOB)
                 .border_1()
-                .border_color(gpui::rgb(0x5a5a6a))
+                .border_color(theme::COLOR_BORDER_KNOB)
                 .text_size(gpui::px(8.0 * scale))
                 .overflow_hidden()
                 .child(""),
@@ -643,15 +786,22 @@ fn device_row(
         .rounded_sm()
         .cursor_pointer()
         .bg(if active == device {
-            gpui::rgb(0x3a5a8a)
+            theme::COLOR_BG_ACTIVE
         } else {
-            gpui::rgb(0x202030)
+            theme::COLOR_BG_RAISED_ALT
         })
         .child(label)
         .on_click({
             let workspace = workspace.clone();
             move |_event, _window, cx| {
                 workspace.update(cx, |ws, cx| {
+                    if device != ws.active_device {
+                        let was_streaming = ws.music_streamer.is_some();
+                        ws.stop_music();
+                        if was_streaming {
+                            ws.status = "Music stopped".to_string();
+                        }
+                    }
                     ws.active_device = device;
                     ws.active_tab = DeviceTab::Preview;
                     cx.notify();
@@ -678,7 +828,7 @@ fn capture_flash_row(workspace: Entity<Workspace>) -> impl IntoElement {
                 .px_3()
                 .py_1()
                 .rounded_sm()
-                .bg(gpui::rgb(0x2a2a3a))
+                .bg(theme::COLOR_BG_RAISED)
                 .cursor_pointer()
                 .child("Capture device")
                 .on_click({
@@ -740,7 +890,7 @@ fn capture_flash_row(workspace: Entity<Workspace>) -> impl IntoElement {
                 .px_3()
                 .py_1()
                 .rounded_sm()
-                .bg(gpui::rgb(0x2a2a3a))
+                .bg(theme::COLOR_BG_RAISED)
                 .cursor_pointer()
                 .child("Flash profile")
                 .on_click({
@@ -808,7 +958,7 @@ fn factory_reset_button(workspace: Entity<Workspace>) -> impl IntoElement {
         .px_3()
         .py_1()
         .rounded_sm()
-        .bg(gpui::rgb(0x5a2020))
+        .bg(theme::COLOR_BG_DANGER)
         .cursor_pointer()
         .child("Factory reset device")
         .on_click({
@@ -835,10 +985,276 @@ fn factory_reset_button(workspace: Entity<Workspace>) -> impl IntoElement {
         })
 }
 
+#[derive(Clone)]
+struct MusicPanelState {
+    mode: u8,
+    gain_index: u8,
+    smoothness: u8,
+    color: [u8; 3],
+    colorful: bool,
+    sink: Option<String>,
+    sink_open: bool,
+    running: bool,
+    levels: [u16; 23],
+}
+
+fn music_panel(workspace: Entity<Workspace>, state: MusicPanelState) -> impl IntoElement {
+    use k::k681::music::engine::{MODE_NAMES, SMOOTHNESS_MAX, SMOOTHNESS_MIN, gain_value};
+
+    let mut panel = gpui::div().flex().flex_col().gap_3().child(
+        gpui::div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(gpui::div().text_xl().child("Music"))
+            .child(
+                gpui::div()
+                    .text_sm()
+                    .text_color(theme::COLOR_TEXT_MUTED)
+                    .child(
+                        "Colors are computed from the output sink audio (what you \
+                             hear) and streamed to the keyboard. Mode, gain, \
+                             smoothness and colors apply immediately; the sink \
+                             applies on Start.",
+                    ),
+            ),
+    );
+
+    // Start / stop (top of the panel).
+    let running = state.running;
+    panel = panel.child(
+        gpui::div()
+            .id(SharedString::from("music-toggle"))
+            .px_4()
+            .py_2()
+            .self_start()
+            .rounded_sm()
+            .cursor_pointer()
+            .bg(if running {
+                theme::COLOR_BG_DANGER
+            } else {
+                theme::COLOR_BG_START
+            })
+            .text_color(theme::COLOR_TEXT_ACTIVE)
+            .child(if running { "Stop" } else { "Start" })
+            .on_click({
+                let workspace = workspace.clone();
+                move |_event, _window, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        if ws.music_streamer.as_ref().is_some_and(|s| s.is_running()) {
+                            ws.stop_music();
+                        } else {
+                            ws.music_streamer = None;
+                            ws.start_music();
+                        }
+                        cx.notify();
+                    });
+                }
+            }),
+    );
+    if running {
+        panel = panel.child(
+            gpui::div()
+                .text_sm()
+                .text_color(theme::COLOR_TEXT_MUTED)
+                .child("Streaming. Mode/gain/smoothness/color apply immediately; sink applies on restart."),
+        );
+    }
+
+    // Mode list.
+    let mut mode_row = gpui::div().flex().flex_wrap().gap_2();
+    for (i, name) in MODE_NAMES.iter().enumerate() {
+        let idx = i as u8;
+        mode_row = mode_row.child(ui::button(
+            format!("music-mode-{i}"),
+            name.to_string(),
+            state.mode == idx,
+            workspace.clone(),
+            move |ws| ws.music_mode = idx,
+        ));
+    }
+    panel = panel.child(ui::section_label("Mode")).child(mode_row);
+
+    // Gain and smoothness: numeric up/down controls.
+    panel = panel.child(ui::numeric_stepper(
+        "music-gain",
+        "Gain (0.5-2.0x)",
+        format!("{:.1}x", gain_value(state.gain_index)),
+        workspace.clone(),
+        |ws| ws.music_gain_index = ws.music_gain_index.saturating_sub(1),
+        |ws| ws.music_gain_index = ws.music_gain_index.min(14).saturating_add(1),
+    ));
+    panel = panel.child(ui::numeric_stepper(
+        "music-smoothness",
+        "Smoothness (4-12)",
+        format!("{}", state.smoothness),
+        workspace.clone(),
+        |ws| ws.music_smoothness = ws.music_smoothness.saturating_sub(1).max(SMOOTHNESS_MIN),
+        |ws| {
+            ws.music_smoothness = ws
+                .music_smoothness
+                .min(SMOOTHNESS_MAX - 1)
+                .saturating_add(1)
+        },
+    ));
+
+    // Base color presets.
+    const PRESETS: [(&str, [u8; 3]); 7] = [
+        ("Red", [255, 0, 0]),
+        ("Green", [0, 255, 0]),
+        ("Blue", [0, 0, 255]),
+        ("Yellow", [255, 255, 0]),
+        ("Magenta", [255, 0, 255]),
+        ("Cyan", [0, 255, 255]),
+        ("White", [255, 255, 255]),
+    ];
+    let mut color_row = gpui::div().flex().flex_wrap().gap_2();
+    for (name, color) in PRESETS {
+        color_row = color_row.child(ui::button(
+            format!("music-color-{name}"),
+            name.to_string(),
+            !state.colorful && state.color == color,
+            workspace.clone(),
+            move |ws| {
+                ws.music_color = color;
+                ws.music_colorful = false;
+            },
+        ));
+    }
+    panel = panel
+        .child(ui::section_label("Base color"))
+        .child(color_row);
+
+    // Custom base color: per-channel numeric controls (steps of 16).
+    for (ch, name) in [(0usize, "Red"), (1, "Green"), (2, "Blue")] {
+        let value = state.color[ch];
+        panel = panel.child(ui::numeric_stepper(
+            &format!("music-ch-{name}"),
+            name,
+            format!("{value}"),
+            workspace.clone(),
+            move |ws| {
+                ws.music_color[ch] = ws.music_color[ch].saturating_sub(16);
+                ws.music_colorful = false;
+            },
+            move |ws| {
+                ws.music_color[ch] = ws.music_color[ch].saturating_add(16);
+                ws.music_colorful = false;
+            },
+        ));
+    }
+
+    panel = panel.child(ui::button(
+        "music-colorful".to_string(),
+        format!("Colorful: {}", if state.colorful { "On" } else { "Off" }),
+        state.colorful,
+        workspace.clone(),
+        |ws| ws.music_colorful = !ws.music_colorful,
+    ));
+
+    // Output sink dropdown: capture what the user hears (e.g. Spotify).
+    let sinks = k::k681::music::list_output_sinks();
+    let sink_label = |sink: &k::k681::music::SinkInfo| {
+        if sink.description.is_empty() {
+            sink.name.clone()
+        } else if sink.is_default {
+            format!("{} (default)", sink.description)
+        } else {
+            sink.description.clone()
+        }
+    };
+    let default_label = sinks
+        .iter()
+        .find(|s| s.is_default)
+        .map(&sink_label)
+        .unwrap_or_else(|| "system default".to_string());
+    let current_label = match &state.sink {
+        None => format!("Default sink ({default_label})"),
+        Some(name) => sinks
+            .iter()
+            .find(|s| &s.name == name)
+            .map(&sink_label)
+            .unwrap_or_else(|| name.clone()),
+    };
+    panel = panel
+        .child(ui::section_label("Output sink"))
+        .child(ui::button(
+            "music-sink-toggle".to_string(),
+            format!(
+                "{} {}",
+                current_label,
+                if state.sink_open { "▴" } else { "▾" }
+            ),
+            state.sink_open,
+            workspace.clone(),
+            |ws| ws.music_sink_open = !ws.music_sink_open,
+        ));
+    if state.sink_open {
+        let mut options = gpui::div()
+            .id(SharedString::from("music-sink-options"))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w(px(theme::DROPDOWN_WIDTH))
+            .max_h(px(theme::DROPDOWN_MAX_HEIGHT))
+            .overflow_y_scroll();
+        options = options.child(ui::button(
+            "music-sink-default".to_string(),
+            format!("Default sink ({default_label})"),
+            state.sink.is_none(),
+            workspace.clone(),
+            |ws| {
+                ws.music_sink = None;
+                ws.music_sink_open = false;
+            },
+        ));
+        for (i, sink) in sinks.into_iter().enumerate() {
+            let selected = state.sink.as_deref() == Some(sink.name.as_str());
+            let label = sink_label(&sink);
+            let sink_name = sink.name.clone();
+            options = options.child(ui::button(
+                format!("music-sink-{i}"),
+                label,
+                selected,
+                workspace.clone(),
+                move |ws| {
+                    ws.music_sink = Some(sink_name.clone());
+                    ws.music_sink_open = false;
+                },
+            ));
+        }
+        panel = panel.child(options);
+    }
+
+    // Live input level meter (23 bands).
+    if state.running || state.levels.iter().any(|&l| l > 0) {
+        let mut meter = gpui::div()
+            .flex()
+            .items_end()
+            .gap_1()
+            .h(px(theme::LEVEL_METER_HEIGHT));
+        for &level in &state.levels {
+            meter = meter.child(
+                gpui::div()
+                    .w(px(theme::LEVEL_BAR_WIDTH))
+                    .h(px(2.0 + level.min(100) as f32 * 0.22))
+                    .bg(theme::level_color(level)),
+            );
+        }
+        panel = panel.child(ui::section_label("Output levels")).child(meter);
+    }
+
+    panel
+}
+
 fn main() {
     let app = gpui_platform::application();
     app.run(|cx: &mut gpui::App| {
-        let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
+        let bounds = Bounds::centered(
+            None,
+            size(px(theme::WINDOW_WIDTH), px(theme::WINDOW_HEIGHT)),
+            cx,
+        );
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -902,5 +1318,7 @@ mod tests {
     fn device_tab_sets_are_distinct() {
         assert!(DeviceKind::K681.tabs().contains(&DeviceTab::Rgb));
         assert!(!DeviceKind::M725.tabs().contains(&DeviceTab::Rgb));
+        assert!(DeviceKind::K681.tabs().contains(&DeviceTab::Music));
+        assert!(!DeviceKind::M725.tabs().contains(&DeviceTab::Music));
     }
 }
