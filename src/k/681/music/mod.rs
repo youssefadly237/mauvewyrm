@@ -1,9 +1,13 @@
-#![allow(dead_code)]
 //! Music colour frames: host audio capture and band analysis.
 //!
 //! The keyboard renders whatever colour frames it receives; all audio
 //! analysis happens here. A frame is one RGB triplet per key slot
 //! ([`super::protocol::MUSIC_FRAME_LEN`] bytes), streamed while active.
+
+#![allow(dead_code)]
+
+pub mod engine;
+pub mod layouts;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, mpsc};
