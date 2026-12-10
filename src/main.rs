@@ -100,6 +100,9 @@ struct Workspace {
     /// Color body as last read from / written to the device, for
     /// deciding whether a working-copy edit actually differs.
     rgb_device_body: Option<Vec<u8>>,
+    window_handle: Option<gpui::AnyWindowHandle>,
+    window_visible: bool,
+    quit_requested: bool,
 }
 
 impl Workspace {
@@ -132,6 +135,9 @@ impl Workspace {
             custom_active: false,
             rgb_dirty: [false; 126],
             rgb_device_body: None,
+            window_handle: None,
+            window_visible: true,
+            quit_requested: false,
         }
     }
 
@@ -212,7 +218,6 @@ impl Workspace {
         }
     }
 
-    /// Push current music settings to a running streamer (live apply).
     fn push_music_config(&self) {
         if let Some(streamer) = &self.music_streamer {
             streamer.update_config(self.music_config());
@@ -248,8 +253,7 @@ struct RootView {
 }
 
 impl RootView {
-    fn new(cx: &mut Context<Self>) -> Self {
-        let workspace = cx.new(|_cx| Workspace::new());
+    fn with_workspace(workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
         let sidebar = cx.new(|cx| {
             let sub = cx.observe(&workspace, |_, _, cx| cx.notify());
             sub.detach();
@@ -266,33 +270,6 @@ impl RootView {
         });
         let sub = cx.observe(&workspace, |_, _, cx| cx.notify());
         sub.detach();
-        // Poll the music streamer so the preview and level meter track
-        // the frames being sent to the keyboard.
-        let workspace_bg = workspace.clone();
-        cx.spawn(move |_this, cx: &mut gpui::AsyncApp| {
-            let mut cx = cx.clone();
-            async move {
-                loop {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(62))
-                        .await;
-                    workspace_bg.update(&mut cx, |ws, cx| {
-                        let snapshot = ws
-                            .music_streamer
-                            .as_ref()
-                            .map(|s| (s.latest_frame(), s.latest_bands()));
-                        if let Some((frame, bands)) = snapshot
-                            && (ws.music_preview != Some(frame) || ws.music_levels != bands)
-                        {
-                            ws.music_preview = Some(frame);
-                            ws.music_levels = bands;
-                            cx.notify();
-                        }
-                    });
-                }
-            }
-        })
-        .detach();
         Self {
             workspace,
             sidebar,
@@ -1183,8 +1160,6 @@ fn music_panel(workspace: Entity<Workspace>, state: MusicPanelState) -> impl Int
             .map(&sink_label)
             .unwrap_or_else(|| name.clone()),
     };
-    // Sink dropdown: toggle + options share one wrapper so an outside
-    // click closes the menu without interfering with option clicks.
     let mut sink_dropdown = gpui::div()
         .w(px(theme::DROPDOWN_WIDTH))
         .on_children_prepainted({
@@ -1754,43 +1729,263 @@ fn rgb_panel(workspace: Entity<Workspace>, scale: f32, state: RgbPanelState) -> 
         .child(content)
 }
 
+fn tray_icon_rgba() -> Vec<u8> {
+    const GLYPH: [&str; 7] = [
+        "X.....X", "XX...XX", "X.X.X.X", "X..X..X", "X.....X", "X.....X", "X.....X",
+    ];
+    let mut rgba = Vec::with_capacity(32 * 32 * 4);
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let border = x < 2 || y < 2 || x >= 30 || y >= 30;
+            let glyph_hit = (5..26).contains(&x)
+                && (5..26).contains(&y)
+                && GLYPH[((y - 5) / 3) as usize]
+                    .chars()
+                    .nth(((x - 5) / 3) as usize)
+                    == Some('X');
+            let (r, g, b) = if border {
+                (96, 64, 128)
+            } else if glyph_hit {
+                (240, 240, 245)
+            } else {
+                (165, 115, 200)
+            };
+            rgba.extend([r, g, b, 255]);
+        }
+    }
+    rgba
+}
+
+static TRAY_AVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(target_os = "linux"))]
+fn make_tray() -> Option<tray_icon::TrayIcon> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(build_tray)).ok()?
+}
+
+fn build_tray() -> Option<tray_icon::TrayIcon> {
+    let menu = tray_icon::menu::Menu::new();
+    let open_item = tray_icon::menu::MenuItem::with_id("open", "Open", true, None);
+    let quit_item = tray_icon::menu::MenuItem::with_id("quit", "Quit", true, None);
+    if menu.append(&open_item).is_err() || menu.append(&quit_item).is_err() {
+        eprintln!("failed to build tray menu");
+        return None;
+    }
+    let icon = match tray_icon::Icon::from_rgba(tray_icon_rgba(), 32, 32) {
+        Ok(icon) => icon,
+        Err(e) => {
+            eprintln!("failed to create tray icon: {e}");
+            return None;
+        }
+    };
+    match tray_icon::TrayIconBuilder::new()
+        .with_id("mauvewyrm")
+        .with_tooltip("Mauvewyrm - left-click toggles the window")
+        .with_title("Mauvewyrm")
+        .with_icon(icon)
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .build()
+    {
+        Ok(tray) => Some(tray),
+        Err(e) => {
+            eprintln!("failed to create tray icon: {e}");
+            None
+        }
+    }
+}
+
 fn main() {
-    let app = gpui_platform::application();
+    // On Linux the tray needs a running GTK event loop for its
+    // AppIndicator D-Bus registration to complete; gpui's loop never
+    // pumps GTK, so the tray lives on its own thread (upstream
+    // tray-icon pattern for non-GTK toolkits).
+    #[cfg(target_os = "linux")]
+    std::thread::spawn(|| {
+        if gtk::init().is_err() {
+            eprintln!("gtk init failed; system tray disabled");
+            return;
+        }
+        let tray = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build_tray))
+            .ok()
+            .flatten();
+        if tray.is_some() {
+            TRAY_AVAILABLE.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _tray = tray;
+        gtk::glib::MainLoop::new(None, false).run();
+    });
+
+    let app = gpui_platform::application().with_quit_mode(gpui::QuitMode::Explicit);
     app.run(|cx: &mut gpui::App| {
-        let bounds = Bounds::centered(
-            None,
-            size(px(theme::WINDOW_WIDTH), px(theme::WINDOW_HEIGHT)),
-            cx,
-        );
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("Mauvewyrm")),
-                    appears_transparent: false,
-                    traffic_light_position: None,
-                }),
-                ..Default::default()
-            },
-            |window, cx| {
-                window.activate_window();
-                window.refresh();
-                let view = cx.new(RootView::new);
-                let handle = view.clone();
-                window
-                    .spawn(cx, async move |cx| {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(250))
-                            .await;
-                        handle.update(cx, |_, cx| cx.notify());
-                    })
-                    .detach();
-                view
-            },
-        )
-        .detach_and_log_err(cx);
+        let workspace = cx.new(|_| Workspace::new());
+
+        // App-level background loop: drains tray events and polls the
+        // music streamer. Lives independently of any window, so the
+        // app keeps running (and music keeps playing) with no window.
+        static BACKGROUND_TASK: std::sync::OnceLock<gpui::Task<()>> = std::sync::OnceLock::new();
+        let workspace_bg = workspace.clone();
+        let task = cx.spawn(move |cx: &mut gpui::AsyncApp| {
+            let cx = cx.clone();
+            async move {
+                let mut cx = cx.clone();
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(62))
+                        .await;
+                    while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
+                        match event.id.as_ref() {
+                            "open" => {
+                                let (visible, handle) = workspace_bg.update(&mut cx, |ws, _cx| {
+                                    (ws.window_visible, ws.window_handle)
+                                });
+                                if visible {
+                                    if let Some(handle) = handle {
+                                        let _ = handle.update(&mut cx, |_, window, _| {
+                                            window.activate_window();
+                                        });
+                                    }
+                                } else {
+                                    let workspace_open = workspace_bg.clone();
+                                    workspace_bg.update(&mut cx, |_ws, cx| {
+                                        open_main_window(cx, workspace_open);
+                                    });
+                                }
+                            }
+                            "quit" => {
+                                workspace_bg.update(&mut cx, |ws, _cx| {
+                                    ws.quit_requested = true;
+                                });
+                                cx.update(|cx| cx.quit());
+                            }
+                            _ => {}
+                        }
+                    }
+                    while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
+                        if let tray_icon::TrayIconEvent::Click {
+                            button: tray_icon::MouseButton::Left,
+                            button_state: tray_icon::MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            let (visible, handle) = workspace_bg
+                                .update(&mut cx, |ws, _cx| (ws.window_visible, ws.window_handle));
+                            if visible {
+                                if let Some(handle) = handle {
+                                    let _ = handle.update(&mut cx, |_, window, _| {
+                                        window.remove_window();
+                                    });
+                                }
+                                workspace_bg.update(&mut cx, |ws, cx| {
+                                    ws.window_visible = false;
+                                    cx.notify();
+                                });
+                            } else {
+                                let workspace_toggle = workspace_bg.clone();
+                                workspace_bg.update(&mut cx, |_ws, cx| {
+                                    open_main_window(cx, workspace_toggle);
+                                });
+                            }
+                        }
+                    }
+                    workspace_bg.update(&mut cx, |ws, cx| {
+                        let snapshot = ws
+                            .music_streamer
+                            .as_ref()
+                            .map(|s| (s.latest_frame(), s.latest_bands()));
+                        if let Some((frame, bands)) = snapshot
+                            && (ws.music_preview != Some(frame) || ws.music_levels != bands)
+                        {
+                            ws.music_preview = Some(frame);
+                            ws.music_levels = bands;
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+        });
+        let _ = BACKGROUND_TASK.set(task);
+
+        // Quit when the last window closes only if quitting was
+        // requested (or no tray exists to reopen from).
+        let workspace_for_quit = workspace.clone();
+        cx.on_window_closed(move |cx, _window_id| {
+            let should_quit = {
+                let ws = workspace_for_quit.read(cx);
+                ws.quit_requested || !TRAY_AVAILABLE.load(std::sync::atomic::Ordering::SeqCst)
+            };
+            if should_quit && cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        open_main_window(cx, workspace);
         cx.activate(true);
     });
+}
+
+fn open_main_window(cx: &mut gpui::App, workspace: Entity<Workspace>) {
+    let bounds = Bounds::centered(
+        None,
+        size(px(theme::WINDOW_WIDTH), px(theme::WINDOW_HEIGHT)),
+        cx,
+    );
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(SharedString::from("Mauvewyrm")),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            ..Default::default()
+        },
+        move |window, cx| {
+            window.activate_window();
+            window.refresh();
+            let view = cx.new(|cx| RootView::with_workspace(workspace.clone(), cx));
+            #[cfg(not(target_os = "linux"))]
+            if !TRAY_AVAILABLE.load(std::sync::atomic::Ordering::SeqCst)
+                && let Some(tray) = make_tray()
+            {
+                TRAY_AVAILABLE.store(true, std::sync::atomic::Ordering::SeqCst);
+                // Keep the tray alive for the app's lifetime.
+                Box::leak(Box::new(tray));
+            }
+            view.update(cx, |root, cx| {
+                root.workspace.update(cx, |ws, _cx| {
+                    ws.window_handle = Some(window.window_handle());
+                    ws.window_visible = true;
+                });
+            });
+            {
+                let view_for_close = view.clone();
+                window.on_window_should_close(cx, move |_window, cx| {
+                    view_for_close.update(cx, |root, cx| {
+                        root.workspace.update(cx, |ws, cx| {
+                            ws.window_visible = false;
+                            cx.notify();
+                        });
+                    });
+                    // Always destroy the window; the app-level
+                    // on_window_closed handler decides whether to quit.
+                    true
+                });
+            }
+            let handle = view.clone();
+            window
+                .spawn(cx, async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(250))
+                        .await;
+                    handle.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            view
+        },
+    )
+    .detach_and_log_err(cx);
 }
 
 #[cfg(test)]
@@ -1851,7 +2046,6 @@ mod tests {
         assert_eq!(body[7], 1);
         assert_eq!(body[126 + 7], 2);
         assert_eq!(body[252 + 7], 3);
-        // Out-of-range slot is a no-op.
         super::set_slot_color(&mut body, 200, [9, 9, 9]);
         assert_eq!(body[200], 0);
     }
@@ -1866,13 +2060,10 @@ mod tests {
         ws.rgb_body = Some(body.clone());
         ws.rgb_device_body = Some(body);
         ws.rgb_selected = Some(5);
-        // Editing to the same color as on the device: not dirty.
         ws.set_rgb_edit([10, 20, 30]);
         assert!(!ws.rgb_dirty[5]);
-        // Different color: dirty.
         ws.set_rgb_edit([10, 20, 31]);
         assert!(ws.rgb_dirty[5]);
-        // Back to the device color: clean again.
         ws.set_rgb_edit([10, 20, 30]);
         assert!(!ws.rgb_dirty[5]);
     }
