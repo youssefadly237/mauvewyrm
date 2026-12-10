@@ -164,6 +164,10 @@ pub const LED_MARKER: [u8; 2] = [0x5a, 0xa5];
 /// Offset of [`LED_MARKER`] inside the LED block.
 pub const LED_MARKER_OFFSET: usize = LED_BLOCK_LEN - LED_MARKER.len();
 
+/// Custom-mode flag (`body[0x09]`): set while the custom per-key
+/// colors should be displayed.
+pub const LED_CUSTOM_FLAG_OFFSET: usize = 0x09;
+
 /// Effect id (`body[0x0A]`).
 pub const LED_EFFECT_ID_OFFSET: usize = 0x0a;
 
@@ -225,6 +229,245 @@ pub const fn led_effect_slot_offset(effect_id: u8) -> Option<usize> {
     } else {
         None
     }
+}
+
+/// One selectable LED effect and its supported controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LedEffectInfo {
+    pub id: u8,
+    pub name: &'static str,
+    pub speed: bool,
+    pub brightness: bool,
+    pub color: bool,
+}
+
+/// All selectable effects in UI order (18 standard + custom + off).
+pub const LED_EFFECTS: [LedEffectInfo; 20] = [
+    LedEffectInfo {
+        id: 0x01,
+        name: "Fixed on",
+        speed: false,
+        brightness: true,
+        color: true,
+    },
+    LedEffectInfo {
+        id: 0x02,
+        name: "Respire",
+        speed: true,
+        brightness: true,
+        color: true,
+    },
+    LedEffectInfo {
+        id: 0x03,
+        name: "Rainbow",
+        speed: true,
+        brightness: true,
+        color: false,
+    },
+    LedEffectInfo {
+        id: 0x04,
+        name: "Flash away",
+        speed: true,
+        brightness: true,
+        color: true,
+    },
+    LedEffectInfo {
+        id: 0x05,
+        name: "Raindrops",
+        speed: true,
+        brightness: true,
+        color: true,
+    },
+    LedEffectInfo {
+        id: 0x06,
+        name: "Rainbow wheel",
+        speed: true,
+        brightness: true,
+        color: true,
+    },
+    LedEffectInfo {
+        id: 0x07,
+        name: "Ripples shining",
+        speed: true,
+        brightness: true,
+        color: true,
+    },
+    LedEffectInfo {
+        id: 0x08,
+        name: "Stars twinkle",
+        speed: true,
+        brightness: true,
+        color: true,
+    },
+    LedEffectInfo {
+        id: 0x09,
+        name: "Shadow disappear",
+        speed: true,
+        brightness: true,
+        color: true,
+    },
+    LedEffectInfo {
+        id: 0x0a,
+        name: "Retro snake",
+        speed: true,
+        brightness: true,
+        color: true,
+    },
+    LedEffectInfo {
+        id: 0x0b,
+        name: "Neon stream",
+        speed: true,
+        brightness: true,
+        color: true,
+    },
+    LedEffectInfo {
+        id: 0x0c,
+        name: "Reaction",
+        speed: true,
+        brightness: true,
+        color: true,
+    },
+    LedEffectInfo {
+        id: 0x0d,
+        name: "Sine wave",
+        speed: true,
+        brightness: true,
+        color: true,
+    },
+    LedEffectInfo {
+        id: 0x0e,
+        name: "Retinue scanning",
+        speed: true,
+        brightness: true,
+        color: true,
+    },
+    LedEffectInfo {
+        id: 0x0f,
+        name: "Rotating windmill",
+        speed: true,
+        brightness: true,
+        color: false,
+    },
+    LedEffectInfo {
+        id: 0x10,
+        name: "Colorful waterfall",
+        speed: true,
+        brightness: true,
+        color: false,
+    },
+    LedEffectInfo {
+        id: 0x11,
+        name: "Blossoming",
+        speed: true,
+        brightness: true,
+        color: false,
+    },
+    LedEffectInfo {
+        id: 0x12,
+        name: "Rotating storm",
+        speed: true,
+        brightness: true,
+        color: true,
+    },
+    LedEffectInfo {
+        id: LED_EFFECT_SELF_DEFINE,
+        name: "Custom",
+        speed: false,
+        brightness: false,
+        color: false,
+    },
+    LedEffectInfo {
+        id: LED_EFFECT_OFF,
+        name: "Off",
+        speed: false,
+        brightness: false,
+        color: false,
+    },
+];
+
+/// Look up an effect by wire id.
+pub fn led_effect_info(effect_id: u8) -> Option<&'static LedEffectInfo> {
+    LED_EFFECTS.iter().find(|e| e.id == effect_id)
+}
+
+/// Per-effect parameters: brightness `0..=4`, speed `0..=4`, color `0..=7`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LedParams {
+    pub brightness: u8,
+    pub speed: u8,
+    pub color: u8,
+}
+
+/// Current effect id in an LED block.
+pub fn led_effect_id(block: &[u8]) -> Option<u8> {
+    block.get(LED_EFFECT_ID_OFFSET).copied()
+}
+
+/// Parameters for an effect in an LED block.
+///
+/// Standard effects read their two-byte slot; Custom reads brightness
+/// from the self-define nibble (speed/color are reported as `0`).
+/// OFF has no parameters and yields `None`.
+pub fn led_params(block: &[u8], effect_id: u8) -> Option<LedParams> {
+    if let Some(offset) = led_effect_slot_offset(effect_id) {
+        let brightness = *block.get(offset)?;
+        let packed = *block.get(offset + 1)?;
+        Some(LedParams {
+            brightness,
+            speed: packed >> LED_SPEED_SHIFT,
+            color: packed & LED_COLOR_INDEX_MASK,
+        })
+    } else if effect_id == LED_EFFECT_SELF_DEFINE {
+        let byte = *block.get(LED_SELF_DEFINE_BRIGHTNESS_OFFSET)?;
+        Some(LedParams {
+            brightness: byte & LED_SELF_DEFINE_BRIGHTNESS_MASK,
+            speed: 0,
+            color: 0,
+        })
+    } else {
+        None
+    }
+}
+
+/// Write parameters for an effect into an LED block. Only fields the
+/// effect supports (per [`LedEffectInfo`]) are written. Returns false
+/// when the effect has no parameters or the block is too short.
+pub fn set_led_params(block: &mut [u8], effect_id: u8, params: LedParams) -> bool {
+    let Some(info) = led_effect_info(effect_id) else {
+        return false;
+    };
+    if effect_id == LED_EFFECT_SELF_DEFINE {
+        let Some(byte) = block.get_mut(LED_SELF_DEFINE_BRIGHTNESS_OFFSET) else {
+            return false;
+        };
+        *byte = (*byte & !LED_SELF_DEFINE_BRIGHTNESS_MASK)
+            | (params.brightness.min(15) & LED_SELF_DEFINE_BRIGHTNESS_MASK);
+        return true;
+    }
+    let Some(offset) = led_effect_slot_offset(effect_id) else {
+        return false;
+    };
+    if block.len() < offset + LED_EFFECT_PARAM_LEN {
+        return false;
+    }
+    if info.brightness {
+        block[offset] = params.brightness.min(15);
+    }
+    if info.speed || info.color {
+        let packed = block[offset + 1];
+        let speed = if info.speed {
+            params.speed.min(15)
+        } else {
+            packed >> LED_SPEED_SHIFT
+        };
+        let color = if info.color {
+            params.color & LED_COLOR_INDEX_MASK
+        } else {
+            packed & LED_COLOR_INDEX_MASK
+        };
+        block[offset + 1] = (speed << LED_SPEED_SHIFT) | color;
+    }
+    true
 }
 
 /// Color group used by the per-key editor.
@@ -337,6 +580,90 @@ mod tests {
             led_effect_slot_offset(LED_EFFECT_ROTATING_STORM),
             Some(0x5c)
         );
+    }
+
+    #[test]
+    fn effect_table_shape_and_flags() {
+        assert_eq!(LED_EFFECTS.len(), 20);
+        // Standard effects are contiguous 0x01..=0x12 in UI order.
+        for (i, info) in LED_EFFECTS[..18].iter().enumerate() {
+            assert_eq!(info.id, i as u8 + 1);
+        }
+        assert_eq!(LED_EFFECTS[18].id, LED_EFFECT_SELF_DEFINE);
+        assert_eq!(LED_EFFECTS[19].id, LED_EFFECT_OFF);
+        // Fixed on has no speed; Rainbow-family effects have no color.
+        assert!(!led_effect_info(0x01).unwrap().speed);
+        assert!(!led_effect_info(0x03).unwrap().color);
+        assert!(!led_effect_info(0x0f).unwrap().color);
+        assert!(led_effect_info(0x02).unwrap().color);
+        assert!(led_effect_info(0x99).is_none());
+    }
+
+    #[test]
+    fn led_params_round_trip_and_flag_filtering() {
+        let mut block = [0u8; LED_BLOCK_LEN];
+        block[LED_EFFECT_ID_OFFSET] = 0x02;
+        assert!(set_led_params(
+            &mut block,
+            0x02,
+            LedParams {
+                brightness: 3,
+                speed: 2,
+                color: 5
+            }
+        ));
+        assert_eq!(led_effect_id(&block), Some(0x02));
+        assert_eq!(
+            led_params(&block, 0x02),
+            Some(LedParams {
+                brightness: 3,
+                speed: 2,
+                color: 5
+            })
+        );
+        // Rainbow (0x03) ignores color writes: existing nibble preserved.
+        let slot = led_effect_slot_offset(0x03).unwrap();
+        block[slot + 1] = 0x20;
+        assert!(set_led_params(
+            &mut block,
+            0x03,
+            LedParams {
+                brightness: 1,
+                speed: 1,
+                color: 7
+            }
+        ));
+        assert_eq!(led_params(&block, 0x03).unwrap().color, 0);
+        assert_eq!(led_params(&block, 0x03).unwrap().speed, 1);
+        // Custom brightness lives in the 0x75 low nibble, high bits kept.
+        block[LED_SELF_DEFINE_BRIGHTNESS_OFFSET] = 0xa0;
+        assert!(set_led_params(
+            &mut block,
+            LED_EFFECT_SELF_DEFINE,
+            LedParams {
+                brightness: 3,
+                speed: 4,
+                color: 6
+            }
+        ));
+        assert_eq!(block[LED_SELF_DEFINE_BRIGHTNESS_OFFSET], 0xa3);
+        assert_eq!(
+            led_params(&block, LED_EFFECT_SELF_DEFINE)
+                .unwrap()
+                .brightness,
+            3
+        );
+        // OFF has no parameters.
+        assert!(led_params(&block, LED_EFFECT_OFF).is_none());
+        assert!(!set_led_params(
+            &mut block,
+            LED_EFFECT_OFF,
+            LedParams {
+                brightness: 1,
+                speed: 1,
+                color: 1
+            }
+        ));
     }
 
     #[test]
