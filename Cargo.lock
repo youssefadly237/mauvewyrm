@@ -3085,6 +3085,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
+name = "mauvewyrm"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "gpui",
+ "gpui_platform",
+ "hidapi",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "maybe-rayon"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4447,18 +4459,6 @@ checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "mauvewyrm"
-version = "0.1.0"
-dependencies = [
- "cpal",
- "gpui",
- "gpui_platform",
- "hidapi",
- "serde",
- "serde_json",
 ]
 
 [[package]]

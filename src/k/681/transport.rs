@@ -7,7 +7,7 @@
 //! GPUI layer.
 
 use super::protocol::{
-    COLOUR_GROUP_BODY_LEN, CONFIG_INTERFACE_NUMBER, Command, DEFAULT_COLOUR_GROUP, HDR_COMMAND,
+    COLOR_GROUP_BODY_LEN, CONFIG_INTERFACE_NUMBER, Command, DEFAULT_COLOR_GROUP, HDR_COMMAND,
     HDR_LENGTH_HI, HDR_LENGTH_LO, HDR_PAGE_COUNT, HDR_PAGE_INDEX, HDR_PARAM, HDR_REPORT_ID,
     HDR_RESERVED, HEADER_LEN, LED_BLOCK_LEN, MATRIX_LAYER_COUNT, MATRIX_LEN, MUSIC_FRAME_LEN,
     PACKET_LEN, PAGE_COUNT_ONE, PAGE_INDEX_FIRST, PARAM_NONE, PRODUCT_ID, REPORT_ID, RGB_TABLE_LEN,
@@ -161,17 +161,17 @@ pub fn read_rgb() -> Result<Vec<u8>> {
     Ok(body(&report, RGB_TABLE_LEN)?.to_vec())
 }
 
-/// Read the per-key colour table (`0x86`). The body is three 128-byte
-/// colour planes at offsets 0, 126 and 252.
-pub fn read_colour_groups() -> Result<Vec<u8>> {
+/// Read the per-key color table (`0x86`). The body is three 128-byte
+/// color planes at offsets 0, 126 and 252.
+pub fn read_color_groups() -> Result<Vec<u8>> {
     let report = exchange(
-        Command::ColourGroup,
-        DEFAULT_COLOUR_GROUP,
+        Command::ColorGroup,
+        DEFAULT_COLOR_GROUP,
         PAGE_COUNT_ONE,
         PAGE_INDEX_FIRST,
-        COLOUR_GROUP_BODY_LEN as u16,
+        COLOR_GROUP_BODY_LEN as u16,
     )?;
-    Ok(body(&report, COLOUR_GROUP_BODY_LEN)?.to_vec())
+    Ok(body(&report, COLOR_GROUP_BODY_LEN)?.to_vec())
 }
 
 pub fn is_connected() -> bool {
@@ -326,16 +326,16 @@ pub fn write_rgb(data: &[u8]) -> Result<()> {
     write_command(Command::RgbTable, PARAM_NONE, data)
 }
 
-/// Write the per-key colour table (`0x06`). The body is three 128-byte
-/// colour planes at offsets 0, 126 and 252; only slots 0..=95 are used.
-pub fn write_colour_groups(data: &[u8]) -> Result<()> {
-    if data.len() != COLOUR_GROUP_BODY_LEN {
+/// Write the per-key color table (`0x06`). The body is three 128-byte
+/// color planes at offsets 0, 126 and 252; only slots 0..=95 are used.
+pub fn write_color_groups(data: &[u8]) -> Result<()> {
+    if data.len() != COLOR_GROUP_BODY_LEN {
         return Err(TransportError::InvalidReport);
     }
-    write_command(Command::ColourGroup, DEFAULT_COLOUR_GROUP, data)
+    write_command(Command::ColorGroup, DEFAULT_COLOR_GROUP, data)
 }
 
-/// Write one music colour frame (`0x08`): one RGB triplet per key slot.
+/// Write one music color frame (`0x08`): one RGB triplet per key slot.
 pub fn write_music_frame(data: &[u8]) -> Result<()> {
     if data.len() != MUSIC_FRAME_LEN {
         return Err(TransportError::InvalidReport);
@@ -392,7 +392,7 @@ mod tests {
         MUSIC_FRAME_LEN, SELF_DEFINE_LED,
     };
     use super::{
-        COLOUR_GROUP_BODY_LEN, MATRIX_LEN, TransportError, write_all_matrix, write_colour_groups,
+        COLOR_GROUP_BODY_LEN, MATRIX_LEN, TransportError, write_all_matrix, write_color_groups,
         write_music_frame,
     };
 
@@ -413,9 +413,9 @@ mod tests {
     }
 
     #[test]
-    fn colour_group_writer_rejects_wrong_length() {
+    fn color_group_writer_rejects_wrong_length() {
         assert!(matches!(
-            write_colour_groups(&[0u8; COLOUR_GROUP_BODY_LEN - 1]),
+            write_color_groups(&[0u8; COLOR_GROUP_BODY_LEN - 1]),
             Err(TransportError::InvalidReport)
         ));
     }

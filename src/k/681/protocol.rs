@@ -12,7 +12,7 @@
 //! | `0x03` | `0x83` | [`Command::Matrix`]       | key matrix, one layer per transfer |
 //! | `0x04` | `0x84` | [`Command::Led`]          | LED/effect configuration block     |
 //! | `0x05` | `0x85` | [`Command::Macro`]        | macro bank                         |
-//! | `0x06` | `0x86` | [`Command::ColourGroup`]  | per-key colour table               |
+//! | `0x06` | `0x86` | [`Command::ColorGroup`]   | per-key color table                |
 //! | `0x08` | `0x88` | [`Command::ScreenParam`]  | small screen parameter write       |
 //! | `0x0A` | `0x8A` | [`Command::RgbTable`]     | light-bar RGB table                |
 //! | `0x0B` | -      | [`Command::ScreenGif`]    | screen/GIF parameter               |
@@ -88,9 +88,9 @@ pub enum Command {
     Led,
     /// `0x05`: macro bank.
     Macro,
-    /// `0x06`: per-key colour table (three colour planes).
-    ColourGroup,
-    /// `0x08`: 7-byte screen parameter write, or a music colour frame
+    /// `0x06`: per-key color table (three color planes).
+    ColorGroup,
+    /// `0x08`: 7-byte screen parameter write, or a music color frame
     /// ([`MUSIC_FRAME_LEN`] bytes).
     ScreenParam,
     /// `0x0A`: light-bar RGB table.
@@ -112,7 +112,7 @@ impl Command {
             Self::Matrix => 0x03,
             Self::Led => 0x04,
             Self::Macro => 0x05,
-            Self::ColourGroup => 0x06,
+            Self::ColorGroup => 0x06,
             Self::ScreenParam => 0x08,
             Self::RgbTable => 0x0a,
             Self::ScreenGif => 0x0b,
@@ -177,7 +177,7 @@ pub const LED_SENSITIVITY_OFFSET: usize = 0x16;
 pub const LED_EFFECT_PARAM_OFFSET: usize = 0x3a;
 
 /// Size of one effect-parameter entry:
-/// `[brightness, (speed << 4) | colour]`.
+/// `[brightness, (speed << 4) | color]`.
 pub const LED_EFFECT_PARAM_LEN: usize = 2;
 
 /// Number of two-byte entries in the `0x3A..0x7D` region (`34`).
@@ -189,11 +189,11 @@ pub const LED_EFFECT_PARAM_COUNT: usize = 34;
 /// Number of standard effects with a per-effect slot (`0x01..0x12`).
 pub const LED_EFFECT_SLOT_COUNT: usize = 18;
 
-/// Low nibble of the second effect-parameter byte is the colour index.
+/// Low nibble of the second effect-parameter byte is the color index.
 ///
 /// Values `0..=6` select that triplet of the slot's RGB-table record;
 /// `7` uses all seven triplets of the record.
-pub const LED_COLOUR_INDEX_MASK: u8 = 0x0f;
+pub const LED_COLOR_INDEX_MASK: u8 = 0x0f;
 
 /// High nibble of the second effect-parameter byte is speed.
 pub const LED_SPEED_SHIFT: u8 = 4;
@@ -227,10 +227,10 @@ pub const fn led_effect_slot_offset(effect_id: u8) -> Option<usize> {
     }
 }
 
-/// Colour group used by the per-key editor.
-pub const DEFAULT_COLOUR_GROUP: u8 = 0;
+/// Color group used by the per-key editor.
+pub const DEFAULT_COLOR_GROUP: u8 = 0;
 
-/// LED block for per-key colour editing: write it before the first `0x06`
+/// LED block for per-key color editing: write it before the first `0x06`
 /// write, then restore the previous block.
 pub const SELF_DEFINE_LED: [u8; LED_BLOCK_LEN] = [
     0x00, 0x03, 0x03, 0x02, 0x00, 0x00, 0x04, 0x04, 0x07, 0x01, 0x15, 0x20, 0x02, 0x00, 0x00, 0x00,
@@ -244,25 +244,25 @@ pub const SELF_DEFINE_LED: [u8; LED_BLOCK_LEN] = [
 ];
 
 // ---------------------------------------------------------------------------
-// Per-key colour table (`0x06` / `0x86`)
+// Per-key color table (`0x06` / `0x86`)
 // ---------------------------------------------------------------------------
 
-/// Body length: three colour planes of 128 bytes each, with a 126-byte stride.
-pub const COLOUR_GROUP_BODY_LEN: usize = 384;
+/// Body length: three color planes of 128 bytes each, with a 126-byte stride.
+pub const COLOR_GROUP_BODY_LEN: usize = 384;
 
-/// Byte stride between colour planes (`0x3f * 2`).
-pub const COLOUR_GROUP_PLANE_STRIDE: usize = 126;
+/// Byte stride between color planes (`0x3f * 2`).
+pub const COLOR_GROUP_PLANE_STRIDE: usize = 126;
 
 /// Logical plane length. Adjacent planes overlap by two bytes.
-pub const COLOUR_GROUP_PLANE_LEN: usize = 128;
+pub const COLOR_GROUP_PLANE_LEN: usize = 128;
 
-/// Number of colour planes (R, G, B).
-pub const COLOUR_GROUP_PLANE_COUNT: usize = 3;
+/// Number of color planes (R, G, B).
+pub const COLOR_GROUP_PLANE_COUNT: usize = 3;
 
 /// Plane offsets inside the body.
-pub const COLOUR_RED_OFFSET: usize = 0;
-pub const COLOUR_GREEN_OFFSET: usize = COLOUR_GROUP_PLANE_STRIDE;
-pub const COLOUR_BLUE_OFFSET: usize = COLOUR_GROUP_PLANE_STRIDE * 2;
+pub const COLOR_RED_OFFSET: usize = 0;
+pub const COLOR_GREEN_OFFSET: usize = COLOR_GROUP_PLANE_STRIDE;
+pub const COLOR_BLUE_OFFSET: usize = COLOR_GROUP_PLANE_STRIDE * 2;
 
 // ---------------------------------------------------------------------------
 // Light-bar RGB table (`0x0A` / `0x8A`)
@@ -277,7 +277,7 @@ pub const RGB_RECORD_LEN: usize = 21;
 /// Fixed table capacity in records: one zero header plus 23 record slots.
 pub const RGB_RECORDS: usize = 24;
 
-/// Records with non-zero colours in a K681 readback, after the zero header.
+/// Records with non-zero colors in a K681 readback, after the zero header.
 ///
 /// The table is fixed at [`RGB_RECORDS`] records; records past the populated
 /// ones read back as zero. Writes preserve the readback table and modify
@@ -310,13 +310,13 @@ pub const SCREEN_PARAM_LEN: usize = 7;
 /// `0x0D` GIF metadata payload length.
 pub const GIF_METADATA_LEN: usize = 5;
 
-/// Key slots in one music colour frame.
+/// Key slots in one music color frame.
 pub const MUSIC_SLOT_COUNT: usize = 126;
 
-/// Music colour frame (`0x08`) payload length: one RGB triplet per slot.
+/// Music color frame (`0x08`) payload length: one RGB triplet per slot.
 pub const MUSIC_FRAME_LEN: usize = MUSIC_SLOT_COUNT * RGB_TRIPLET_LEN;
 
-/// Named music modes streamed as colour frames.
+/// Named music modes streamed as color frames.
 pub const MUSIC_MODE_COUNT: usize = 10;
 
 #[cfg(test)]

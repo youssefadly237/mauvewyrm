@@ -4,7 +4,7 @@
 #[derive(Debug, Clone, Copy)]
 pub struct KeySpec {
     pub label: &'static str,
-    /// Matrix slot / `0x06` colour-group offset (0..=95).
+    /// Matrix slot / `0x06` color-group offset (0..=95).
     pub slot: u8,
     pub x: f32,
     pub y: f32,

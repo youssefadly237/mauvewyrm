@@ -91,6 +91,15 @@ struct Workspace {
     music_streamer: Option<k::k681::music::streamer::MusicStreamer>,
     music_preview: Option<[u8; k::k681::protocol::MUSIC_FRAME_LEN]>,
     music_levels: [u16; 23],
+    rgb_body: Option<Vec<u8>>,
+    rgb_selected: Option<u8>,
+    rgb_edit: [u8; 3],
+    led_backup: Option<Vec<u8>>,
+    custom_active: bool,
+    rgb_dirty: [bool; 126],
+    /// Color body as last read from / written to the device, for
+    /// deciding whether a working-copy edit actually differs.
+    rgb_device_body: Option<Vec<u8>>,
 }
 
 impl Workspace {
@@ -116,6 +125,13 @@ impl Workspace {
             music_streamer: None,
             music_preview: None,
             music_levels: [0; 23],
+            rgb_body: None,
+            rgb_selected: None,
+            rgb_edit: [255, 0, 0],
+            led_backup: None,
+            custom_active: false,
+            rgb_dirty: [false; 126],
+            rgb_device_body: None,
         }
     }
 
@@ -202,6 +218,27 @@ impl Workspace {
             streamer.update_config(self.music_config());
         }
     }
+
+    /// Set the RGB editor color, updating the working copy of the
+    /// device body immediately and marking the slot unsaved.
+    fn set_rgb_edit(&mut self, color: [u8; 3]) {
+        self.rgb_edit = color;
+        if let Some(slot) = self.rgb_selected {
+            let s = slot as usize;
+            let device_color = self.rgb_device_body.as_ref().and_then(|device| {
+                if device.len() >= 384 && s < 126 {
+                    Some([device[s], device[126 + s], device[252 + s]])
+                } else {
+                    None
+                }
+            });
+            if let Some(body) = &mut self.rgb_body {
+                set_slot_color(body, s, color);
+            }
+            // Dirty only when the edit actually differs from the device.
+            self.rgb_dirty[s] = device_color.is_some_and(|d| d != color);
+        }
+    }
 }
 
 struct RootView {
@@ -283,10 +320,13 @@ impl Render for RootView {
             running: ws.music_streamer.as_ref().is_some_and(|s| s.is_running()),
             levels: ws.music_levels,
         };
-        let preview_colors: Vec<u8> = ws
-            .music_preview
-            .map(|frame| frame.to_vec())
-            .unwrap_or_default();
+        let preview_colors: Vec<u8> = if let Some(frame) = ws.music_preview {
+            frame.to_vec()
+        } else if let Some(body) = &ws.rgb_body {
+            planar_to_interleaved(body)
+        } else {
+            Vec::new()
+        };
 
         let available_w_raw: f32 = window.bounds().size.width.into();
         let mut available_w = available_w_raw;
@@ -346,8 +386,12 @@ impl Render for RootView {
                             .flex_col()
                             .child(self.tabbar.clone())
                             .child(
-                                gpui::div().flex_1().p_4().overflow_hidden().child(
-                                    match active_tab {
+                                gpui::div()
+                                    .id(SharedString::from("main-scroll"))
+                                    .flex_1()
+                                    .p_4()
+                                    .overflow_y_scroll()
+                                    .child(match active_tab {
                                         DeviceTab::Preview => match active_device {
                                             DeviceKind::K681 => gpui::div()
                                                 .flex()
@@ -367,9 +411,17 @@ impl Render for RootView {
                                         DeviceTab::Macros => gpui::div()
                                             .child("Advanced macros workspace (coming soon).")
                                             .into_any_element(),
-                                        DeviceTab::Rgb => gpui::div()
-                                            .child("Per-key RGB editing (coming soon).")
-                                            .into_any_element(),
+                                        DeviceTab::Rgb => rgb_panel(
+                                            self.workspace.clone(),
+                                            scale,
+                                            RgbPanelState {
+                                                body: ws.rgb_body.clone(),
+                                                selected: ws.rgb_selected,
+                                                edit: ws.rgb_edit,
+                                                dirty: ws.rgb_dirty,
+                                            },
+                                        )
+                                        .into_any_element(),
                                         DeviceTab::Effects => gpui::div()
                                             .child("Effects and advanced settings (coming soon).")
                                             .into_any_element(),
@@ -475,8 +527,7 @@ impl Render for RootView {
                                             )
                                             .child(factory_reset_button(self.workspace.clone()))
                                             .into_any_element(),
-                                    },
-                                ),
+                                    }),
                             ),
                     ),
             )
@@ -674,101 +725,179 @@ impl Render for TabBar {
 #[derive(Clone, Debug, PartialEq, IntoElement)]
 struct KeyboardPreview {
     scale: f32,
-    /// Live music frame (`378` bytes, empty when not streaming).
+    /// Live frame colors (`378` bytes interleaved, empty when none).
     colors: Vec<u8>,
 }
 
 impl RenderOnce for KeyboardPreview {
     fn render(self, _window: &mut Window, _cx: &mut gpui::App) -> impl IntoElement {
-        use k::k681::layout::{CANVAS_H, CANVAS_W, KEYS, KNOB};
+        keyboard_grid(self.scale, self.colors, None, None, None)
+    }
+}
 
-        let scale = self.scale;
-        let mut container = gpui::div()
-            .relative()
-            .w(gpui::px(CANVAS_W * scale))
-            .h(gpui::px(CANVAS_H * scale))
-            .bg(theme::COLOR_BG_INSET)
-            .border_1()
-            .border_color(theme::COLOR_BORDER)
-            .rounded_sm()
-            .overflow_hidden();
+/// Keyboard grid rendering. `colors` is interleaved RGB per slot
+/// (378 bytes). When `workspace` is given, keys are clickable
+/// selectors that set the RGB editor's selected slot and edit color.
+fn keyboard_grid(
+    scale: f32,
+    colors: Vec<u8>,
+    selected: Option<u8>,
+    dirty: Option<&[bool; 126]>,
+    workspace: Option<Entity<Workspace>>,
+) -> impl IntoElement {
+    use k::k681::layout::{CANVAS_H, CANVAS_W, KEYS, KNOB};
 
-        for key in KEYS {
-            let font_size = (if key.w < 32.0 { 8.0 } else { 10.0 }) * scale;
-            let label = key.label;
-            let slot = key.slot as usize;
-            let lit = self.colors.len() == k::k681::protocol::MUSIC_FRAME_LEN
-                && slot * 3 + 2 < self.colors.len();
-            let (bg, fg) = if lit {
-                let r = self.colors[slot * 3] as u32;
-                let g = self.colors[slot * 3 + 1] as u32;
-                let b = self.colors[slot * 3 + 2] as u32;
-                if r | g | b > 0 {
-                    let luminance = (r + g + b) / 3;
-                    (
-                        gpui::rgb((r << 16) | (g << 8) | b),
-                        if luminance > 140 {
-                            theme::COLOR_BG
-                        } else {
-                            theme::COLOR_TEXT_ACTIVE
-                        },
-                    )
-                } else {
-                    (theme::COLOR_BG_RAISED, theme::COLOR_TEXT_DIM)
-                }
+    let mut container = gpui::div()
+        .relative()
+        .w(gpui::px(CANVAS_W * scale))
+        .h(gpui::px(CANVAS_H * scale))
+        .bg(theme::COLOR_BG_INSET)
+        .border_1()
+        .border_color(theme::COLOR_BORDER)
+        .rounded_sm()
+        .overflow_hidden();
+
+    for key in KEYS {
+        let font_size = (if key.w < 32.0 { 8.0 } else { 10.0 }) * scale;
+        let label = key.label;
+        let slot = key.slot as usize;
+        let lit = colors.len() == k::k681::protocol::MUSIC_FRAME_LEN && slot * 3 + 2 < colors.len();
+        let (bg, fg) = if lit {
+            let r = colors[slot * 3] as u32;
+            let g = colors[slot * 3 + 1] as u32;
+            let b = colors[slot * 3 + 2] as u32;
+            if r | g | b > 0 {
+                let luminance = (r + g + b) / 3;
+                (
+                    gpui::rgb((r << 16) | (g << 8) | b),
+                    if luminance > 140 {
+                        theme::COLOR_BG
+                    } else {
+                        theme::COLOR_TEXT_ACTIVE
+                    },
+                )
             } else {
                 (theme::COLOR_BG_RAISED, theme::COLOR_TEXT_DIM)
-            };
-            let glyph = match label {
-                "Up" => "▲",
-                "Down" => "▼",
-                "Left" => "◀",
-                "Right" => "▶",
-                other => other,
-            };
-            container = container.child(
+            }
+        } else {
+            (theme::COLOR_BG_RAISED, theme::COLOR_TEXT_DIM)
+        };
+        let glyph = match label {
+            "Up" => "▲",
+            "Down" => "▼",
+            "Left" => "◀",
+            "Right" => "▶",
+            other => other,
+        };
+        // Outer frame around the key: amber while unsaved, white
+        // while selected, subtle otherwise.
+        let outline = if dirty.is_some_and(|d| d[slot]) {
+            theme::COLOR_LEVEL_MID
+        } else if selected == Some(key.slot) {
+            theme::COLOR_TEXT_ACTIVE
+        } else {
+            theme::COLOR_BORDER_RAISED
+        };
+        let mut key_div = gpui::div()
+            .id(SharedString::from(format!("rgb-key-{}", key.slot)))
+            .absolute()
+            .left(gpui::px(key.x * scale - 2.0))
+            .top(gpui::px(key.y * scale - 2.0))
+            .w(gpui::px(key.w * scale + 4.0))
+            .h(gpui::px(key.h * scale + 4.0))
+            .p(gpui::px(2.))
+            .rounded_sm()
+            .bg(outline)
+            .child(
                 gpui::div()
-                    .absolute()
-                    .left(gpui::px(key.x * scale))
-                    .top(gpui::px(key.y * scale))
-                    .w(gpui::px(key.w * scale))
-                    .h(gpui::px(key.h * scale))
+                    .w_full()
+                    .h_full()
                     .flex()
                     .items_center()
                     .justify_center()
                     .bg(bg)
                     .text_color(fg)
-                    .border_1()
-                    .border_color(theme::COLOR_BORDER_RAISED)
                     .rounded_sm()
                     .text_size(gpui::px(font_size))
                     .overflow_hidden()
                     .child(glyph),
             );
+        if let Some(workspace) = &workspace {
+            let workspace = workspace.clone();
+            let slot_u8 = key.slot;
+            key_div = key_div
+                .cursor_pointer()
+                .on_click(move |_event, window, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        ws.rgb_selected = Some(slot_u8);
+                        if let Some(body) = &ws.rgb_body {
+                            let s = slot_u8 as usize;
+                            if s < 126 && body.len() >= 384 {
+                                ws.rgb_edit = [body[s], body[126 + s], body[252 + s]];
+                            }
+                        }
+                        cx.notify();
+                    });
+                    // No colors read yet: fetch them so this key (and
+                    // editing in general) works without a manual Read.
+                    if workspace.read(cx).rgb_body.is_none() {
+                        let workspace_bg = workspace.clone();
+                        window
+                            .spawn(
+                                cx,
+                                async move |cx| match k::k681::transport::read_color_groups() {
+                                    Ok(body) => {
+                                        workspace_bg.update(cx, |ws, cx| {
+                                            let selected = ws.rgb_selected;
+                                            ws.rgb_device_body = Some(body.clone());
+                                            ws.rgb_body = Some(body.clone());
+                                            if let Some(s) = selected {
+                                                let s = s as usize;
+                                                if s < 126 && body.len() >= 384 {
+                                                    ws.rgb_edit =
+                                                        [body[s], body[126 + s], body[252 + s]];
+                                                }
+                                            }
+                                            ws.status = "Read device colors".to_string();
+                                            cx.notify();
+                                        });
+                                    }
+                                    Err(e) => {
+                                        workspace_bg.update(cx, |ws, cx| {
+                                            ws.status = format!("Error: {e}");
+                                            cx.notify();
+                                        });
+                                    }
+                                },
+                            )
+                            .detach();
+                    }
+                });
         }
-
-        container = container.child(
-            gpui::div()
-                .absolute()
-                .left(gpui::px(KNOB.x * scale))
-                .top(gpui::px(KNOB.y * scale))
-                .w(gpui::px(KNOB.w * scale))
-                .h(gpui::px(KNOB.h * scale))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(theme::COLOR_BORDER_RAISED)
-                .text_color(theme::COLOR_TEXT_KNOB)
-                .border_1()
-                .border_color(theme::COLOR_BORDER_KNOB)
-                .text_size(gpui::px(8.0 * scale))
-                .overflow_hidden()
-                .child(""),
-        );
-
-        container
+        container = container.child(key_div);
     }
+
+    container = container.child(
+        gpui::div()
+            .absolute()
+            .left(gpui::px(KNOB.x * scale))
+            .top(gpui::px(KNOB.y * scale))
+            .w(gpui::px(KNOB.w * scale))
+            .h(gpui::px(KNOB.h * scale))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::COLOR_BORDER_RAISED)
+            .text_color(theme::COLOR_TEXT_KNOB)
+            .border_1()
+            .border_color(theme::COLOR_BORDER_KNOB)
+            .text_size(gpui::px(8.0 * scale))
+            .overflow_hidden()
+            .child(""),
+    );
+
+    container
 }
 
 fn device_row(
@@ -1364,6 +1493,274 @@ fn music_panel(workspace: Entity<Workspace>, state: MusicPanelState) -> impl Int
         .child(color_group)
 }
 
+struct RgbPanelState {
+    body: Option<Vec<u8>>,
+    selected: Option<u8>,
+    edit: [u8; 3],
+    dirty: [bool; 126],
+}
+
+/// Convert a planar color-group body (R/G/B planes, stride 126) to
+/// interleaved per-slot RGB triplets.
+fn planar_to_interleaved(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(378);
+    for slot in 0..126 {
+        out.push(body.get(slot).copied().unwrap_or(0));
+        out.push(body.get(126 + slot).copied().unwrap_or(0));
+        out.push(body.get(252 + slot).copied().unwrap_or(0));
+    }
+    out
+}
+
+/// Preset click behavior: clicking the already-active color turns the
+/// key off (black); otherwise the key takes the preset color.
+fn toggled_preset_color(current: [u8; 3], preset: [u8; 3]) -> [u8; 3] {
+    if current == preset { [0, 0, 0] } else { preset }
+}
+
+fn set_slot_color(body: &mut [u8], slot: usize, color: [u8; 3]) {
+    if slot < 126 && body.len() >= 384 {
+        body[slot] = color[0];
+        body[126 + slot] = color[1];
+        body[252 + slot] = color[2];
+    }
+}
+
+fn rgb_panel(workspace: Entity<Workspace>, scale: f32, state: RgbPanelState) -> impl IntoElement {
+    let colors = state
+        .body
+        .as_deref()
+        .map(planar_to_interleaved)
+        .unwrap_or_default();
+    let selected_label = state
+        .selected
+        .and_then(|s| {
+            k::k681::layout::KEYS
+                .iter()
+                .find(|k| k.slot == s)
+                .map(|k| format!("{} (slot {})", k.label, s))
+        })
+        .unwrap_or_else(|| "none".to_string());
+
+    let button = |id: &str, label: &str, active: bool| {
+        gpui::div()
+            .id(SharedString::from(id.to_string()))
+            .px_3()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .bg(theme::button_bg(active))
+            .text_color(theme::button_text(active))
+            .child(label.to_string())
+    };
+
+    let read_button = button("rgb-read", "Read device colors", false).on_click({
+        let workspace = workspace.clone();
+        move |_event, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.status = "Reading colors...".to_string();
+                cx.notify();
+            });
+            let workspace_bg = workspace.clone();
+            window
+                .spawn(cx, async move |cx| {
+                    let msg = match k::k681::transport::read_color_groups() {
+                        Ok(body) => {
+                            let count = body.len();
+                            workspace_bg.update(cx, |ws, cx| {
+                                ws.rgb_device_body = Some(body.clone());
+                                ws.rgb_body = Some(body);
+                                ws.rgb_dirty = [false; 126];
+                                ws.status = format!("Read {count} bytes of colors");
+                                cx.notify();
+                            });
+                            return;
+                        }
+                        Err(e) => format!("Error: {e}"),
+                    };
+                    workspace_bg.update(cx, |ws, cx| {
+                        ws.status = msg;
+                        cx.notify();
+                    });
+                })
+                .detach();
+        }
+    });
+
+    let apply_button = button("rgb-apply", "Apply changes", true).on_click({
+        let workspace = workspace.clone();
+        move |_event, window, cx| {
+            let (body_opt, selected, edit, was_active, backup) = {
+                let ws = workspace.read(cx);
+                (
+                    ws.rgb_body.clone(),
+                    ws.rgb_selected,
+                    ws.rgb_edit,
+                    ws.custom_active,
+                    ws.led_backup.clone(),
+                )
+            };
+            workspace.update(cx, |ws, cx| {
+                ws.status = "Applying custom colors...".to_string();
+                cx.notify();
+            });
+            let workspace_bg = workspace.clone();
+            window
+                .spawn(cx, async move |cx| {
+                    let result = (|body_opt: &Option<Vec<u8>>| -> k::k681::transport::Result<(
+                            Vec<u8>,
+                            Option<Vec<u8>>,
+                        )> {
+                            let mut stored = backup.clone();
+                            if !was_active {
+                                let previous = k::k681::transport::read_led()?;
+                                k::k681::transport::write_led(&k::k681::protocol::SELF_DEFINE_LED)?;
+                                stored = Some(previous);
+                            }
+                            let mut body = match body_opt {
+                                Some(body) => body.clone(),
+                                None => k::k681::transport::read_color_groups()?,
+                            };
+                            if let Some(slot) = selected {
+                                set_slot_color(&mut body, slot as usize, edit);
+                            }
+                            k::k681::transport::write_color_groups(&body)?;
+                            Ok((body, stored))
+                        })(&body_opt);
+                    let msg = match result {
+                        Ok((body, stored)) => {
+                            workspace_bg.update(cx, |ws, cx| {
+                                ws.rgb_device_body = Some(body.clone());
+                                ws.rgb_body = Some(body);
+                                ws.led_backup = stored;
+                                ws.rgb_dirty = [false; 126];
+                                ws.custom_active = true;
+                                ws.status = "Custom colors applied".to_string();
+                                cx.notify();
+                            });
+                            return;
+                        }
+                        Err(e) => format!("Error: {e}"),
+                    };
+                    workspace_bg.update(cx, |ws, cx| {
+                        ws.status = msg;
+                        cx.notify();
+                    });
+                })
+                .detach();
+        }
+    });
+
+    const PRESETS: [(&str, [u8; 3]); 7] = [
+        ("Red", [255, 0, 0]),
+        ("Green", [0, 255, 0]),
+        ("Blue", [0, 0, 255]),
+        ("Yellow", [255, 255, 0]),
+        ("Magenta", [255, 0, 255]),
+        ("Cyan", [0, 255, 255]),
+        ("White", [255, 255, 255]),
+    ];
+    let mut preset_row = gpui::div().flex().flex_wrap().gap_2();
+    for (name, color) in PRESETS {
+        preset_row = preset_row.child(ui::button(
+            format!("rgb-preset-{name}"),
+            name.to_string(),
+            state.edit == color,
+            workspace.clone(),
+            move |ws| {
+                let next = toggled_preset_color(ws.rgb_edit, color);
+                ws.set_rgb_edit(next);
+            },
+        ));
+    }
+    preset_row = preset_row.child(ui::button(
+        "rgb-preset-off".to_string(),
+        "Off".to_string(),
+        state.edit == [0, 0, 0],
+        workspace.clone(),
+        |ws| ws.set_rgb_edit([0, 0, 0]),
+    ));
+
+    let mut content = gpui::div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            gpui::div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(read_button)
+                .child(apply_button),
+        )
+        .child(keyboard_grid(
+            scale,
+            colors,
+            state.selected,
+            Some(&state.dirty),
+            Some(workspace.clone()),
+        ))
+        .child(
+            gpui::div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(ui::section_label("Selected"))
+                .child(selected_label),
+        )
+        .child(preset_row);
+
+    let mut channel_row = gpui::div().flex().flex_wrap().items_center().gap_4();
+    for (ch, name) in [(0usize, "Red"), (1, "Green"), (2, "Blue")] {
+        let value = state.edit[ch];
+        channel_row = channel_row.child(ui::numeric_stepper(
+            &format!("rgb-ch-{name}"),
+            name,
+            format!("{value}"),
+            workspace.clone(),
+            theme::CHANNEL_LABEL_WIDTH,
+            move |ws| {
+                let mut edit = ws.rgb_edit;
+                edit[ch] = edit[ch].saturating_sub(16);
+                ws.set_rgb_edit(edit);
+            },
+            move |ws| {
+                let mut edit = ws.rgb_edit;
+                edit[ch] = edit[ch].saturating_add(16);
+                ws.set_rgb_edit(edit);
+            },
+        ));
+    }
+    content = content.child(channel_row);
+
+    content = content.child(
+        gpui::div()
+            .text_sm()
+            .text_color(theme::COLOR_TEXT_MUTED)
+            .child("Applying switches the keyboard to your custom colors."),
+    );
+
+    gpui::div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            gpui::div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(gpui::div().text_xl().child("RGB"))
+                .child(
+                    gpui::div()
+                        .text_sm()
+                        .text_color(theme::COLOR_TEXT_MUTED)
+                        .child("Per-key custom colors."),
+                ),
+        )
+        .child(content)
+}
+
 fn main() {
     let app = gpui_platform::application();
     app.run(|cx: &mut gpui::App| {
@@ -1429,6 +1826,62 @@ mod tests {
         assert_eq!(decoded.led, vec![0x5a, 0xa5]);
         assert_eq!(decoded.matrix, vec![1, 2, 3]);
         assert_eq!(decoded.rgb, vec![4, 5, 6]);
+    }
+
+    #[test]
+    fn planar_body_converts_to_interleaved() {
+        let mut body = vec![0u8; 384];
+        body[5] = 10;
+        body[126 + 5] = 20;
+        body[252 + 5] = 30;
+        let out = super::planar_to_interleaved(&body);
+        assert_eq!(out.len(), 378);
+        assert_eq!(&out[15..18], &[10, 20, 30]);
+    }
+
+    #[test]
+    fn preset_click_toggles_off_when_active() {
+        assert_eq!(
+            super::toggled_preset_color([255, 255, 0], [255, 255, 0]),
+            [0, 0, 0]
+        );
+        assert_eq!(
+            super::toggled_preset_color([255, 0, 0], [255, 255, 0]),
+            [255, 255, 0]
+        );
+    }
+
+    #[test]
+    fn set_slot_color_writes_planes() {
+        let mut body = vec![0u8; 384];
+        super::set_slot_color(&mut body, 7, [1, 2, 3]);
+        assert_eq!(body[7], 1);
+        assert_eq!(body[126 + 7], 2);
+        assert_eq!(body[252 + 7], 3);
+        // Out-of-range slot is a no-op.
+        super::set_slot_color(&mut body, 200, [9, 9, 9]);
+        assert_eq!(body[200], 0);
+    }
+
+    #[test]
+    fn dirty_only_when_edit_differs_from_device() {
+        let mut ws = super::Workspace::new();
+        let mut body = vec![0u8; 384];
+        body[5] = 10;
+        body[126 + 5] = 20;
+        body[252 + 5] = 30;
+        ws.rgb_body = Some(body.clone());
+        ws.rgb_device_body = Some(body);
+        ws.rgb_selected = Some(5);
+        // Editing to the same color as on the device: not dirty.
+        ws.set_rgb_edit([10, 20, 30]);
+        assert!(!ws.rgb_dirty[5]);
+        // Different color: dirty.
+        ws.set_rgb_edit([10, 20, 31]);
+        assert!(ws.rgb_dirty[5]);
+        // Back to the device color: clean again.
+        ws.set_rgb_edit([10, 20, 30]);
+        assert!(!ws.rgb_dirty[5]);
     }
 
     #[test]

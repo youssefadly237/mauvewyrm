@@ -79,8 +79,8 @@ pub const HEADER_HEIGHT: f32 = 48.0;
 pub const SIDEBAR_WIDTH: f32 = 220.0;
 /// Stepper row label width.
 pub const LABEL_WIDTH: f32 = 150.0;
-/// Compact stepper label width (single-letter channel labels).
-pub const CHANNEL_LABEL_WIDTH: f32 = 28.0;
+/// Compact stepper label width (channel names like "Green").
+pub const CHANNEL_LABEL_WIDTH: f32 = 48.0;
 /// Dropdown field width.
 pub const DROPDOWN_WIDTH: f32 = 420.0;
 /// Dropdown list maximum height before scrolling.
