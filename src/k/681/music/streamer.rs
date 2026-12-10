@@ -7,9 +7,10 @@
 
 use super::AudioCapture;
 use super::engine::{MusicEngine, gain_value};
-use super::smooth_levels;
+use super::moving_average;
 use crate::k::k681::protocol::MUSIC_FRAME_LEN;
 use crate::k::k681::transport;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -39,7 +40,7 @@ impl Default for StreamConfig {
         Self {
             mode: 0,
             base_color: [0, 255, 0],
-            colorful: false,
+            colorful: true,
             gain_index: 5,
             smoothness: 4,
             sink: None,
@@ -84,7 +85,7 @@ impl MusicStreamer {
                 initial.colorful,
                 initial.smoothness,
             );
-            let mut smoothed = [0u16; 23];
+            let mut frame_history: VecDeque<[u16; 23]> = VecDeque::new();
             loop {
                 // Apply live settings (mode/gain/smoothness/color).
                 let live = thread_shared.config.lock().unwrap().clone();
@@ -93,8 +94,15 @@ impl MusicStreamer {
                 engine.colorful = live.colorful;
                 engine.smoothness = live.smoothness;
                 let raw = capture.levels(gain_value(live.gain_index));
-                smoothed = smooth_levels(&smoothed, &raw);
-                let bands = smoothed;
+                // Smoothness: moving average over the last
+                // `smoothness` band frames (zero-padded at startup).
+                frame_history.push_front(raw);
+                let window = live.smoothness.clamp(4, 12) as usize;
+                while frame_history.len() > window {
+                    frame_history.pop_back();
+                }
+                let history: Vec<[u16; 23]> = frame_history.iter().copied().collect();
+                let bands = moving_average(&history, live.smoothness);
                 *thread_shared.latest_bands.lock().unwrap() = bands;
                 let frame = engine.frame(&bands);
                 *thread_shared.latest_frame.lock().unwrap() = frame;
@@ -172,7 +180,7 @@ mod tests {
         assert_eq!(config.gain_index, 5);
         assert_eq!(gain_value(config.gain_index), 1.0);
         assert_eq!(config.smoothness, 4);
-        assert!(!config.colorful);
+        assert!(config.colorful);
     }
 
     #[test]

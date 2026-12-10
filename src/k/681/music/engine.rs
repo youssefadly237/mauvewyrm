@@ -1,34 +1,34 @@
 //! Per-mode color computation: band levels in, one 378-byte frame out.
 //!
-//! Modes are indexed as in the builder dispatch: `0` = streams,
-//! `1` = flower rings, `2` = stream variant (filled from the far end),
-//! `3` = single color, `4` = audio bar with decaying history,
-//! `5` = expanding blooms, `6` = happy scatter, `7`/`8` = falling notes
-//! (slow/fast), `9` = sine sweep, `10` = sequential chase. Unknown indices
-//! fall back to streams.
+//! Each mode is parallel to an original music effect (named per mode
+//! in `MODE_NAMES` below): `0` streams, `1` flower rings, `2` offset
+//! streams, `3` single color, `4` cascade, `5` blooms, `6` happy,
+//! `7` falling notes, `8` closing fronts, `9` sine wave, `10` chase.
+//! Unknown indices fall back to streams.
 
-use super::layouts::{AUDIOBAR_GROUPS, FLOWER_GROUPS, HAPPY_GROUPS, STREAM_GROUPS};
+use super::layouts::{AUDIOBAR_LINES, FLOWER_GROUPS, HAPPY_LINES, ROW_GROUPS};
 use crate::k::k681::layout::KEYS;
 use crate::k::k681::protocol::MUSIC_FRAME_LEN;
+use std::collections::VecDeque;
 
 /// Gain slider position to multiplier (16 positions, `0.5..=2.0`).
 pub fn gain_value(index: u8) -> f32 {
     0.5 + 0.1 * index.min(15) as f32
 }
 
-/// Display names for builder modes `0..=10`.
+/// Display names for modes `0..=10` (original names in trailing comments).
 pub const MODE_NAMES: [&str; 11] = [
-    "Streams",
-    "Flower",
-    "Stream variant",
-    "Single color",
-    "Audio bar",
-    "Blooms",
-    "Happy",
-    "Falling notes (slow)",
-    "Falling notes (fast)",
-    "Sine sweep",
-    "Chase",
+    "Streams",        // "Audio dance - soft"
+    "Flower",         // "Dazzling - rock"
+    "Offset streams", // "Clouds rise and snow fly - routine"
+    "Single color",   // "Light Field Change - voice"
+    "Cascade",        // "The gurgling stream - regular"
+    "Blooms",         // "Blooming - passion"
+    "Happy",          // "Pearl falling jade plate - rock"
+    "Falling notes",  // "Clouds follow the moon - passion"
+    "Closing fronts", // "Mountains and Flowing Waters - regular"
+    "Sine wave",      // "Raining like silk - regular"
+    "Chase",          // no named counterpart
 ];
 
 /// Smoothness slider range (`4` = least smoothing .. `12` = most).
@@ -36,7 +36,7 @@ pub const SMOOTHNESS_MIN: u8 = 4;
 pub const SMOOTHNESS_MAX: u8 = 12;
 pub const SMOOTHNESS_DEFAULT: u8 = 4;
 
-/// Lit-key count and partial numerator for a level and group size.
+/// Lit-key count and partial fraction for a level and group size.
 /// Returns `(full_keys, partial)`: `full_keys` keys at full color, and
 /// when `partial > 0` one more key scaled by `partial`.
 fn lit_count(level: u16, total: usize) -> (usize, f32) {
@@ -54,38 +54,30 @@ fn lit_count(level: u16, total: usize) -> (usize, f32) {
 }
 
 fn scale_color(color: [u8; 3], scale: f32) -> [u8; 3] {
-    color.map(|c| (c as f32 * scale).round().clamp(0.0, 255.0) as u8)
+    // Truncating per-channel scale.
+    color.map(|c| (c as f32 * scale).clamp(0.0, 255.0) as u8)
 }
 
-/// Band driving group `gi` of `groups` (bands spread evenly over groups).
-fn group_band(bands: &[u16; 23], gi: usize, groups: usize) -> u16 {
-    if groups == 0 {
-        return 0;
-    }
-    bands[gi * bands.len() / groups].min(100)
-}
-
-fn mean_level(bands: &[u16; 23]) -> u16 {
-    bands.iter().sum::<u16>() / bands.len() as u16
-}
-
-/// One falling note: a single lit key moving through its band group.
+/// One falling note (mode 7): a segment travelling through its group.
 #[derive(Clone, Copy)]
-struct Note {
+struct FallNote {
     group: usize,
+    start: usize,
+    len: usize,
     pos: usize,
-    born: u64,
+    kind: u8,
 }
 
-/// One expanding bloom centred on a key slot.
+/// One expanding bloom (mode 5).
 #[derive(Clone, Copy)]
 struct Bloom {
-    slot: u8,
-    age: u32,
+    cx: f32,
+    cy: f32,
+    progress: f32,
+    duration: f32,
+    step: f32,
     color: [u8; 3],
 }
-
-const BLOOM_MAX_AGE: u32 = 14;
 
 /// Stateful per-mode frame generator.
 pub struct MusicEngine {
@@ -100,14 +92,23 @@ pub struct MusicEngine {
     flower_level: u16,
     single_level: u16,
     single_color: [u8; 3],
-    audiobar_level: [u16; AUDIOBAR_GROUPS.len()],
-    prev_bands: [u16; 23],
-    notes: Vec<Note>,
-    blooms: Vec<Bloom>,
+    /// Mode 4 delay line of band 1 (front = most recent).
+    history: VecDeque<u16>,
+    prev_band1: u16,
+    prev_band1_flag: bool,
+    prev_band2: u16,
+    prev_band2_flag: bool,
+    bloom: Option<Bloom>,
+    idle_counter: u8,
+    flash: u8,
+    fall_gate: bool,
+    notes: Vec<FallNote>,
+    sparkle_active: [bool; 6],
+    sparkle_offset: [usize; 6],
+    sine_phase: i32,
     rng: u64,
     frame_counter: u64,
     chase_index: usize,
-    sine_phase: f32,
 }
 
 impl MusicEngine {
@@ -116,6 +117,11 @@ impl MusicEngine {
     }
 
     pub fn with_smoothness(mode: u8, base_color: [u8; 3], colorful: bool, smoothness: u8) -> Self {
+        // Seed from wall-clock time so random elements vary per run.
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.as_nanos() as u64) ^ ((d.as_nanos() >> 64) as u64))
+            .unwrap_or(0);
         Self {
             mode,
             base_color,
@@ -124,14 +130,22 @@ impl MusicEngine {
             flower_level: 0,
             single_level: 0,
             single_color: base_color,
-            audiobar_level: [0; AUDIOBAR_GROUPS.len()],
-            prev_bands: [0; 23],
+            history: VecDeque::new(),
+            prev_band1: 0,
+            prev_band1_flag: false,
+            prev_band2: 0,
+            prev_band2_flag: false,
+            bloom: None,
+            idle_counter: 0,
+            flash: 0,
+            fall_gate: false,
             notes: Vec::new(),
-            blooms: Vec::new(),
-            rng: 0x9e37_79b9_7f4a_7c15,
+            sparkle_active: [false; 6],
+            sparkle_offset: [0; 6],
+            sine_phase: 360,
+            rng: (0x9e37_79b9_7f4a_7c15 ^ seed) | 1,
             frame_counter: 0,
             chase_index: 0,
-            sine_phase: 0.0,
         }
     }
 
@@ -152,8 +166,23 @@ impl MusicEngine {
         (self.next_rng() % n as u64) as usize
     }
 
+    fn rng_unit(&mut self) -> f32 {
+        (self.next_rng() >> 40) as f32 / (1u64 << 24) as f32
+    }
+
     fn key_color(&self, slot: usize) -> [u8; 3] {
-        const PRESETS: [[u8; 3]; 8] = [
+        if self.colorful {
+            self.colorful_color(slot)
+        } else {
+            self.base_color
+        }
+    }
+
+    /// Colorful palette, parallel to the built-in Colorful effect: a
+    /// smooth gradient cycling through endpoint colors, interpolated
+    /// per channel along the key order and drifting over time.
+    fn colorful_color(&self, slot: usize) -> [u8; 3] {
+        const ENDPOINTS: [[u8; 3]; 8] = [
             [255, 0, 0],
             [255, 0, 255],
             [255, 255, 0],
@@ -163,11 +192,19 @@ impl MusicEngine {
             [255, 128, 0],
             [0, 128, 0],
         ];
-        if self.colorful {
-            PRESETS[slot % PRESETS.len()]
-        } else {
-            self.base_color
-        }
+        // Gradient position: two steps per slot along the key order,
+        // advancing slowly with time so the gradient flows.
+        let pos = slot as f32 * 2.0 + self.frame_counter as f32 * 0.5;
+        let segment = (pos / 30.0).floor();
+        let index = (segment as usize) % ENDPOINTS.len();
+        let next = (index + 1) % ENDPOINTS.len();
+        let t = (pos / 30.0).fract();
+        let (a, b) = (ENDPOINTS[index], ENDPOINTS[next]);
+        std::array::from_fn(|ch| {
+            (t * (a[ch] as f32 - b[ch] as f32) + b[ch] as f32)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        })
     }
 
     fn put(frame: &mut [u8; MUSIC_FRAME_LEN], slot: usize, color: [u8; 3]) {
@@ -186,37 +223,47 @@ impl MusicEngine {
         }
     }
 
-    /// Flat, de-duplicated key order through the stream groups.
-    fn stream_order(&self) -> Vec<u8> {
-        let mut out: Vec<u8> = Vec::new();
-        for group in STREAM_GROUPS {
-            for &slot in group.iter() {
-                if !out.contains(&slot) {
-                    out.push(slot);
-                }
-            }
-        }
-        out
-    }
-
-    /// Fill the lit prefix of `group` for `level`; reversed fills from the end.
-    fn fill_group(
-        &self,
-        frame: &mut [u8; MUSIC_FRAME_LEN],
-        group: &[u8],
-        level: u16,
-        reverse: bool,
-    ) {
+    /// Fill the lit prefix of `group` for `level`.
+    fn fill_group(&self, frame: &mut [u8; MUSIC_FRAME_LEN], group: &[u8], level: u16) {
         let (full, partial) = lit_count(level, group.len());
         for (i, &slot) in group.iter().enumerate() {
-            let rank = if reverse { group.len() - 1 - i } else { i };
-            if rank < full {
+            if i < full {
                 Self::put(frame, slot as usize, self.key_color(slot as usize));
-            } else if rank == full && partial > 0.0 {
+            } else if i == full && partial > 0.0 {
                 let c = scale_color(self.key_color(slot as usize), partial);
                 Self::put(frame, slot as usize, c);
             }
         }
+    }
+
+    /// Fill whole subgroups of a line by level fraction; the subgroup
+    /// after the lit prefix is scaled by the partial fraction.
+    fn fill_line(&self, frame: &mut [u8; MUSIC_FRAME_LEN], subgroups: &[&[u8]], level: u16) {
+        let (full, partial) = lit_count(level, subgroups.len());
+        for (gi, sub) in subgroups.iter().enumerate() {
+            if gi < full {
+                for &slot in *sub {
+                    Self::put(frame, slot as usize, self.key_color(slot as usize));
+                }
+            } else if gi == full && partial > 0.0 {
+                for &slot in *sub {
+                    let c = scale_color(self.key_color(slot as usize), partial);
+                    Self::put(frame, slot as usize, c);
+                }
+            }
+        }
+    }
+
+    /// Rising-edge flag transition helper (built-in trigger pattern):
+    /// returns true when the comparison flag flips low->high while high.
+    fn rising_trigger(limit: u16, cur: u16, prev: &mut u16, prev_flag: &mut bool) -> bool {
+        let flag = *prev < cur;
+        let fired = flag != *prev_flag && *prev_flag && cur > limit;
+        if flag != *prev_flag {
+            *prev_flag = flag;
+        }
+        *prev = cur;
+        fired
     }
 
     /// Compute the next frame from the current band levels (`0..=100`).
@@ -227,29 +274,38 @@ impl MusicEngine {
             1 => self.flower(&mut frame, bands),
             2 => self.stream_variant(&mut frame, bands),
             3 => self.single(&mut frame, bands),
-            4 => self.audiobar(&mut frame, bands),
+            4 => self.delay_cascade(&mut frame, bands),
             5 => self.blooms(&mut frame, bands),
             6 => self.happy(&mut frame, bands),
-            7 => self.falling(&mut frame, bands, 2),
-            8 => self.falling(&mut frame, bands, 1),
-            9 => self.sine_sweep(&mut frame, bands),
-            10 => self.chase(&mut frame, bands),
+            7 => self.falling_notes(&mut frame, bands),
+            8 => self.sparkle_fall(&mut frame, bands),
+            9 => self.sine_wave(&mut frame, bands),
+            10 => self.chase(&mut frame),
             _ => self.stream(&mut frame, bands),
         }
         frame
     }
 
     fn stream(&self, frame: &mut [u8; MUSIC_FRAME_LEN], bands: &[u16; 23]) {
-        for (gi, group) in STREAM_GROUPS.iter().enumerate() {
-            let band = group_band(bands, gi, STREAM_GROUPS.len());
-            self.fill_group(frame, group, band, false);
+        for (li, line) in AUDIOBAR_LINES.iter().enumerate() {
+            self.fill_line(frame, line, bands[li + 1]);
         }
     }
 
     fn stream_variant(&self, frame: &mut [u8; MUSIC_FRAME_LEN], bands: &[u16; 23]) {
-        for (gi, group) in STREAM_GROUPS.iter().enumerate() {
-            let band = group_band(bands, gi, STREAM_GROUPS.len());
-            self.fill_group(frame, group, band, true);
+        // Row groups, driven by bands offset by one; the lit fraction
+        // uses the first row's key count as the total for every row.
+        let total = ROW_GROUPS[0].len();
+        for (gi, group) in ROW_GROUPS.iter().enumerate() {
+            let (full, partial) = lit_count(bands[gi + 1], total);
+            for (i, &slot) in group.iter().enumerate() {
+                if i < full {
+                    Self::put(frame, slot as usize, self.key_color(slot as usize));
+                } else if i == full && partial > 0.0 {
+                    let c = scale_color(self.key_color(slot as usize), partial);
+                    Self::put(frame, slot as usize, c);
+                }
+            }
         }
     }
 
@@ -279,161 +335,343 @@ impl MusicEngine {
 
     fn single(&mut self, frame: &mut [u8; MUSIC_FRAME_LEN], bands: &[u16; 23]) {
         let level = if bands[2] > 0 { bands[2] } else { bands[12] }.min(100);
-        if level >= self.single_level {
-            self.single_level = level;
-            self.single_color = level_color(level, self.base_color, self.colorful);
+        // Brightness scales truncatingly by level/100. With Colorful on,
+        // the threshold color and level are held with hysteresis (decay
+        // at most 10/frame); otherwise the base color scales directly
+        // by the current input level.
+        let color = if self.colorful {
+            if level < self.single_level {
+                let drop = (self.single_level - level).min(10);
+                self.single_level = self.single_level.saturating_sub(drop);
+            } else {
+                self.single_level = level;
+                self.single_color = level_color(level, self.base_color, true);
+            }
+            scale_trunc(self.single_color, self.single_level)
         } else {
-            // Fall by at most 10 per frame; color held while falling.
-            self.single_level = self.single_level.saturating_sub(10).max(level);
-        }
-        let color = self.single_color;
+            scale_trunc(self.base_color, level)
+        };
         for slot in 0..126 {
             Self::put(frame, slot, color);
         }
     }
 
-    fn audiobar(&mut self, frame: &mut [u8; MUSIC_FRAME_LEN], bands: &[u16; 23]) {
-        let decay = self.smoothness as u16;
-        for (gi, group) in AUDIOBAR_GROUPS.iter().enumerate() {
-            let target = group_band(bands, gi, AUDIOBAR_GROUPS.len());
-            let shown = if target >= self.audiobar_level[gi] {
-                target
-            } else {
-                self.audiobar_level[gi].saturating_sub(decay).max(target)
-            };
-            self.audiobar_level[gi] = shown;
-            self.fill_group(frame, group, shown, false);
+    fn delay_cascade(&mut self, frame: &mut [u8; MUSIC_FRAME_LEN], bands: &[u16; 23]) {
+        self.history.push_front(bands[1].min(100));
+        while self.history.len() > AUDIOBAR_LINES.len() {
+            self.history.pop_back();
+        }
+        for (li, line) in AUDIOBAR_LINES.iter().enumerate() {
+            let level = self.history.get(li).copied().unwrap_or(0);
+            self.fill_line(frame, line, level);
+        }
+    }
+
+    fn canvas_bounds(&self) -> (f32, f32, f32, f32) {
+        let (mut min_x, mut min_y) = (f32::MAX, f32::MAX);
+        let (mut max_x, mut max_y) = (0.0f32, 0.0f32);
+        for key in KEYS {
+            min_x = min_x.min(key.x);
+            min_y = min_y.min(key.y);
+            max_x = max_x.max(key.x + key.w);
+            max_y = max_y.max(key.y + key.h);
+        }
+        (min_x, min_y, max_x, max_y)
+    }
+
+    fn pick_color(&mut self) -> [u8; 3] {
+        if self.colorful {
+            let index = self.rng_below(8);
+            self.key_color(index)
+        } else {
+            self.base_color
         }
     }
 
     fn blooms(&mut self, frame: &mut [u8; MUSIC_FRAME_LEN], bands: &[u16; 23]) {
-        let mean = mean_level(bands);
-        // Spawn chance rises with the overall level; silence stays dark.
-        let chance = (mean / 2) as usize;
-        if chance > 0 && self.rng_below(100) < chance {
-            let order = self.stream_order();
-            if !order.is_empty() {
-                let slot = order[self.rng_below(order.len())];
-                let color = self.key_color(slot as usize);
-                self.blooms.push(Bloom {
-                    slot,
-                    age: 0,
-                    color,
-                });
-            }
+        let (min_x, min_y, max_x, max_y) = self.canvas_bounds();
+        let cur = bands[1].min(100);
+        let fired = Self::rising_trigger(49, cur, &mut self.prev_band1, &mut self.prev_band1_flag);
+        if fired && self.bloom.is_none() {
+            let unit = (max_x - min_x) / 720.0;
+            let duration = cur as f32 * (1.0 + self.rng_below(3) as f32);
+            self.bloom = Some(Bloom {
+                cx: min_x + self.rng_below(720) as f32 * unit,
+                cy: (min_y + max_y) / 2.0 + (self.rng_below(81) as f32 - 40.0) * unit,
+                progress: 0.0,
+                duration,
+                step: (duration / 5.0).max(1.0),
+                color: self.pick_color(),
+            });
         }
 
-        let mut alive = Vec::with_capacity(self.blooms.len());
-        for mut bloom in self.blooms.drain(..) {
-            bloom.age += 1;
-            if bloom.age > BLOOM_MAX_AGE {
-                continue;
-            }
-            alive.push(bloom);
-            let Some(centre) = KEYS.iter().find(|k| k.slot == bloom.slot) else {
-                continue;
-            };
-            let radius = bloom.age as f32;
-            let fade = 1.0 - bloom.age as f32 / (BLOOM_MAX_AGE as f32 + 1.0);
+        if let Some(bloom) = self.bloom.as_mut() {
+            bloom.progress += bloom.step;
+            let unit = (max_x - min_x) / 720.0;
+            let half = (bloom.progress / 2.0).max(1.0);
             for key in KEYS {
-                // Key pitch is roughly 55px in layout coordinates.
-                let dx = (key.x - centre.x) / 55.0;
-                let dy = (key.y - centre.y) / 55.0;
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist <= radius {
-                    let scale = (1.0 - dist / (radius + 1.0)) * fade;
-                    let c = scale_color(bloom.color, scale.clamp(0.0, 1.0));
+                let cx = key.x + key.w / 2.0;
+                let cy = key.y + key.h / 2.0;
+                let dx = (cx - bloom.cx) / unit;
+                let dy = (cy - bloom.cy) / unit;
+                let frac = (dx * dx + dy * dy).sqrt() / half;
+                if frac <= 1.0 {
+                    // Brightness rings from the center outward.
+                    let ring = if frac < 0.2 {
+                        1.0
+                    } else if frac < 0.4 {
+                        0.7
+                    } else if frac < 0.7 {
+                        0.4
+                    } else {
+                        0.2
+                    };
+                    let c = scale_color(bloom.color, ring);
                     Self::add_put(frame, key.slot as usize, c);
                 }
             }
-        }
-        self.blooms = alive;
-    }
-
-    fn happy(&mut self, frame: &mut [u8; MUSIC_FRAME_LEN], bands: &[u16; 23]) {
-        for (gi, group) in HAPPY_GROUPS.iter().enumerate() {
-            let band = group_band(bands, gi, HAPPY_GROUPS.len());
-            let mut shuffled: Vec<u8> = group.to_vec();
-            // Per-frame shuffle so lit keys scatter instead of filling a prefix.
-            for i in (1..shuffled.len()).rev() {
-                let j = self.rng_below(i + 1);
-                shuffled.swap(i, j);
+            if bloom.progress >= bloom.duration {
+                self.bloom = None;
             }
-            self.fill_group(frame, &shuffled, band, false);
+            return;
         }
-    }
 
-    fn falling(&mut self, frame: &mut [u8; MUSIC_FRAME_LEN], bands: &[u16; 23], step_every: u64) {
-        // Rising edge per band spawns a note at the top of its group.
-        for (gi, _group) in STREAM_GROUPS.iter().enumerate() {
-            let band = group_band(bands, gi, STREAM_GROUPS.len());
-            let prev = group_band(&self.prev_bands, gi, STREAM_GROUPS.len());
-            if band >= 40 && band > prev {
-                self.notes.push(Note {
-                    group: gi,
-                    pos: 0,
-                    born: self.frame_counter,
-                });
+        // Idle rects: every third frame, two rectangles sized by
+        // bands 1 and 2 at random positions.
+        self.idle_counter += 1;
+        if self.idle_counter < 3 {
+            return;
+        }
+        self.idle_counter = 0;
+        let unit = (max_x - min_x) / 720.0;
+        for band_idx in [1usize, 2] {
+            let level = bands[band_idx].min(100) as f32;
+            let size = level * (0.5 + self.rng_unit()) * unit;
+            if size <= 0.0 {
+                continue;
             }
-        }
-        self.prev_bands = *bands;
-
-        if self.frame_counter.is_multiple_of(step_every.max(1)) {
-            for note in &mut self.notes {
-                // A note renders at its spawn position for one frame.
-                if note.born < self.frame_counter {
-                    note.pos += 1;
+            let left = min_x + self.rng_unit() * (max_x - min_x - size).max(0.0);
+            let top = min_y + self.rng_unit() * (max_y - min_y - size).max(0.0);
+            let color = self.pick_color();
+            for key in KEYS {
+                let cx = key.x + key.w / 2.0;
+                let cy = key.y + key.h / 2.0;
+                if cx >= left && cx <= left + size && cy >= top && cy <= top + size {
+                    Self::put(frame, key.slot as usize, color);
                 }
             }
         }
-        self.notes.retain(|n| n.pos < STREAM_GROUPS[n.group].len());
-        for note in &self.notes {
-            let slot = STREAM_GROUPS[note.group][note.pos] as usize;
-            Self::put(frame, slot, self.key_color(slot));
+    }
+
+    fn happy(&self, frame: &mut [u8; MUSIC_FRAME_LEN], bands: &[u16; 23]) {
+        for (li, line) in HAPPY_LINES.iter().enumerate() {
+            self.fill_line(frame, line, bands[li + 1]);
         }
     }
 
-    fn sine_sweep(&mut self, frame: &mut [u8; MUSIC_FRAME_LEN], bands: &[u16; 23]) {
-        let mean = mean_level(bands);
-        self.sine_phase += 0.03 + mean as f32 / 100.0 * 0.12;
-        let order = self.stream_order();
-        if order.is_empty() {
+    fn falling_notes(&mut self, frame: &mut [u8; MUSIC_FRAME_LEN], bands: &[u16; 23]) {
+        let cur = bands[2].min(100);
+        if Self::rising_trigger(59, cur, &mut self.prev_band2, &mut self.prev_band2_flag)
+            && self.flash == 0
+        {
+            self.flash = 2;
+        }
+
+        // Trigger flash: whole keyboard lit for two frames.
+        if self.flash > 0 {
+            self.flash -= 1;
+            for slot in 0..126 {
+                Self::put(frame, slot, self.key_color(slot));
+            }
             return;
         }
-        let centre = (0.5 + 0.5 * self.sine_phase.sin()) * (order.len() - 1) as f32;
-        for (i, &slot) in order.iter().enumerate() {
-            let dist = (i as f32 - centre).abs();
-            let scale = if dist < 1.5 {
-                1.0
-            } else if dist < 3.5 {
-                0.5
-            } else if dist < 5.5 {
-                0.25
-            } else {
+
+        // Notes update every second frame.
+        self.fall_gate = !self.fall_gate;
+        if !self.fall_gate {
+            return;
+        }
+
+        // Spawn a note in each free group with signal: random start in
+        // the first third, length from the band level, kind 1..=3.
+        for (gi, group) in ROW_GROUPS.iter().enumerate() {
+            let band = bands[gi + 1].min(100) as usize;
+            let occupied = self.notes.iter().any(|n| n.group == gi);
+            if occupied || band == 0 {
                 continue;
-            };
-            let c = scale_color(self.key_color(slot as usize), scale);
-            Self::add_put(frame, slot as usize, c);
+            }
+            let size = group.len();
+            let start = self.rng_below(size / 3 + 1);
+            let mut len = band * size / 100 + 1;
+            if start + len > size {
+                len = size.saturating_sub(start + 1);
+            }
+            let kind = (self.rng_below(3) + 1) as u8;
+            self.notes.push(FallNote {
+                group: gi,
+                start,
+                len,
+                pos: 0,
+                kind,
+            });
+        }
+
+        // Render and advance: kinds 1-2 grow a segment from the start
+        // offset; kind 3 flashes the whole group once then frees.
+        let mut notes = std::mem::take(&mut self.notes);
+        let mut alive = Vec::with_capacity(notes.len());
+        for mut note in notes.drain(..) {
+            let group = ROW_GROUPS[note.group];
+            if note.kind == 3 {
+                for &slot in group.iter() {
+                    Self::put(frame, slot as usize, self.key_color(slot as usize));
+                }
+                continue;
+            }
+            let drawn = note.pos.min(note.len);
+            for &slot in &group[note.start..note.start + drawn] {
+                Self::put(frame, slot as usize, self.key_color(slot as usize));
+            }
+            note.pos += if note.len <= 6 { 1 } else { 2 };
+            if note.pos <= note.len {
+                alive.push(note);
+            }
+        }
+        self.notes = alive;
+    }
+
+    fn sparkle_fall(&mut self, frame: &mut [u8; MUSIC_FRAME_LEN], bands: &[u16; 23]) {
+        let cur = bands[1].min(100);
+        if Self::rising_trigger(59, cur, &mut self.prev_band1, &mut self.prev_band1_flag)
+            && self.flash == 0
+        {
+            self.flash = 2;
+        }
+        if self.flash > 0 {
+            self.flash -= 1;
+            return;
+        }
+
+        self.fall_gate = !self.fall_gate;
+        if !self.fall_gate {
+            return;
+        }
+
+        for (gi, group) in ROW_GROUPS.iter().enumerate() {
+            let band = bands[gi + 1].min(100);
+            let half = group.len() / 2;
+            // Scaled level for the inactive sparkle width (x1.3, clamp).
+            let scaled = ((band as f32 * 1.3) as u16).min(100);
+            let (lit, _) = lit_count(scaled, half);
+
+            if !self.sparkle_active[gi] && band >= 50 {
+                self.sparkle_active[gi] = true;
+                self.sparkle_offset[gi] = 0;
+            }
+
+            if self.sparkle_active[gi] {
+                // Two fronts closing in from both ends: keys within
+                // `offset` of either end are lit.
+                let offset = self.sparkle_offset[gi];
+                for counter in 0..=half {
+                    let idx = half - counter;
+                    if counter <= offset {
+                        let slot = group[idx] as usize;
+                        Self::put(frame, slot, self.key_color(slot));
+                    }
+                }
+                for (counter, &slot) in group[half + 1..].iter().enumerate() {
+                    if counter <= offset {
+                        let slot = slot as usize;
+                        Self::put(frame, slot, self.key_color(slot));
+                    }
+                }
+                // Advance the fronts: +2 for large groups (until near
+                // the middle), +1 otherwise; deactivate past the middle.
+                let offset = &mut self.sparkle_offset[gi];
+                if group.len() > 15 && *offset < half.saturating_sub(2) {
+                    *offset += 2;
+                } else {
+                    *offset += 1;
+                }
+                if self.sparkle_offset[gi] > half {
+                    self.sparkle_active[gi] = false;
+                }
+            } else if lit > 0 && self.rng_below(3) == 2 {
+                // Inactive sparkle: keys within `lit` of either end,
+                // shown only on a one-in-three roll for this group.
+                for counter in 0..=half {
+                    if counter <= lit {
+                        let slot = group[half - counter] as usize;
+                        Self::put(frame, slot, self.key_color(slot));
+                    }
+                }
+                for (counter, &slot) in group[half + 1..].iter().enumerate() {
+                    if counter <= lit {
+                        let slot = slot as usize;
+                        Self::put(frame, slot, self.key_color(slot));
+                    }
+                }
+            }
         }
     }
 
-    fn chase(&mut self, frame: &mut [u8; MUSIC_FRAME_LEN], bands: &[u16; 23]) {
-        let order = self.stream_order();
-        if order.is_empty() {
+    fn sine_wave(&mut self, frame: &mut [u8; MUSIC_FRAME_LEN], bands: &[u16; 23]) {
+        // Sine wave across the physical key coordinates: x sweeps
+        // across the canvas while y oscillates around the center by
+        // an amplitude from band 1; each sample lights the key whose
+        // rectangle contains the point. Phase decrements 20 degrees
+        // per frame over 720.
+        self.sine_phase -= 20;
+        if self.sine_phase < 0 {
+            self.sine_phase = 720;
+        }
+        let (min_x, min_y, max_x, max_y) = self.canvas_bounds();
+        let unit = (max_x - min_x) / 720.0;
+        let band = bands[1].min(100) as i32;
+        let left = band * 126 / 100;
+        let center_x = (min_x + max_x) / 2.0;
+        let center_y = (min_y + max_y) / 2.0;
+        let mut counter = 0i32;
+        while counter <= 720 {
+            let x = center_x + (counter as f32 - 360.0) * unit;
+            let degrees = (self.sine_phase + counter) as f32;
+            let y = center_y + degrees.to_radians().sin() * left as f32 * unit;
+            for key in KEYS {
+                if x >= key.x && x < key.x + key.w && y >= key.y && y < key.y + key.h {
+                    let slot = key.slot as usize;
+                    Self::put(frame, slot, self.key_color(slot));
+                    break;
+                }
+            }
+            counter += 63;
+        }
+    }
+
+    fn chase(&mut self, frame: &mut [u8; MUSIC_FRAME_LEN]) {
+        let total: usize = ROW_GROUPS.iter().map(|g| g.len()).sum();
+        if total == 0 {
             return;
         }
-        let step = 1 + (mean_level(bands) >= 50) as usize;
-        self.chase_index = (self.chase_index + step) % order.len();
-        for (back, scale) in [(0usize, 1.0f32), (1, 0.5), (2, 0.25)] {
-            let idx = (self.chase_index + order.len() - back) % order.len();
-            let slot = order[idx] as usize;
-            let c = scale_color(self.key_color(slot), scale);
-            Self::add_put(frame, slot, c);
+        self.chase_index = (self.chase_index + 1) % total;
+        let mut remaining = self.chase_index;
+        for group in ROW_GROUPS {
+            if remaining < group.len() {
+                let slot = group[remaining] as usize;
+                Self::put(frame, slot, self.key_color(slot));
+                return;
+            }
+            remaining -= group.len();
         }
     }
 }
 
-/// Color for the single-color mode by level threshold (builder bands).
+/// Truncating per-channel color scale by `level / 100`.
+fn scale_trunc(color: [u8; 3], level: u16) -> [u8; 3] {
+    color.map(|c| ((c as u16 * level.min(100)) / 100) as u8)
+}
+
+/// Color for the single-color mode by level threshold.
 fn level_color(level: u16, base: [u8; 3], colorful: bool) -> [u8; 3] {
     if !colorful {
         return base;
@@ -513,11 +751,13 @@ mod tests {
         bands[2] = 80;
         let frame = engine.frame(&bands);
         assert_eq!(lit_slots(&frame).len(), 126);
-        assert!(frame.chunks(3).all(|t| t == [0, 255, 0]));
+        // Brightness scales by level/100: 255 * 80 / 100 = 204.
+        assert!(frame.chunks(3).all(|t| t == [0, 204, 0]));
 
         let mut engine = MusicEngine::new(3, [0, 255, 0], true);
         let frame = engine.frame(&bands);
-        assert!(frame.chunks(3).all(|t| t == [255, 128, 0]));
+        // Threshold orange at level 80, scaled by 80/100.
+        assert!(frame.chunks(3).all(|t| t == [204, 102, 0]));
     }
 
     #[test]
@@ -525,57 +765,71 @@ mod tests {
         let mut engine = MusicEngine::new(0, [255, 0, 0], false);
         let frame = engine.frame(&[100; 23]);
         let lit = lit_slots(&frame);
-        let unique: std::collections::HashSet<u8> = STREAM_GROUPS
+        let unique: std::collections::HashSet<u8> = AUDIOBAR_LINES
             .iter()
-            .flat_map(|g| g.iter().copied())
+            .flat_map(|line| line.iter().flat_map(|sub| sub.iter().copied()))
             .collect();
         assert_eq!(lit.len(), unique.len());
     }
 
     #[test]
-    fn stream_variant_fills_from_far_end() {
-        // Only band group 0 driven: prefix fill lights group start,
-        // variant lights group end.
+    fn stream_is_driven_per_band() {
+        // Band 1 drives audiobar line 0 only (bands offset by one).
+        let mut engine = MusicEngine::new(0, [255, 0, 0], false);
         let mut bands = [0u16; 23];
-        bands[0] = 50;
-        let mut prefix = MusicEngine::new(0, [255, 0, 0], false);
-        let prefix_frame = prefix.frame(&bands);
-        let mut variant = MusicEngine::new(2, [255, 0, 0], false);
-        let variant_frame = variant.frame(&bands);
-        assert_ne!(prefix_frame, variant_frame);
-        let first = STREAM_GROUPS[0][0] as usize;
-        let last = *STREAM_GROUPS[0].last().unwrap() as usize;
-        assert!(prefix_frame[first * 3] > 0);
-        assert!(variant_frame[last * 3] > 0);
+        bands[1] = 100;
+        let frame = engine.frame(&bands);
+        let lit = lit_slots(&frame);
+        let line0: std::collections::HashSet<u8> = AUDIOBAR_LINES[0]
+            .iter()
+            .flat_map(|sub| sub.iter().copied())
+            .collect();
+        assert_eq!(lit.len(), line0.len());
+        assert!(line0.contains(&(AUDIOBAR_LINES[0][0][0])));
     }
 
     #[test]
-    fn audiobar_decays_with_smoothness_history() {
-        let mut engine = MusicEngine::with_smoothness(4, [255, 0, 0], false, 4);
-        let loud = [100; 23];
-        let frame_loud = engine.frame(&loud);
-        assert!(!lit_slots(&frame_loud).is_empty());
-        let frame_after = engine.frame(&[0; 23]);
-        // History decay (4/step) keeps most keys lit after one silent frame.
-        assert!(
-            lit_slots(&frame_after).len() * 2 >= lit_slots(&frame_loud).len(),
-            "audiobar should hold history: {} vs {}",
-            lit_slots(&frame_after).len(),
-            lit_slots(&frame_loud).len()
-        );
+    fn stream_variant_uses_offset_bands_prefix() {
+        // Group 0 of the variant is driven by band 1, filled as a prefix.
+        let mut engine = MusicEngine::new(2, [255, 0, 0], false);
+        let mut bands = [0u16; 23];
+        bands[1] = 50;
+        let frame = engine.frame(&bands);
+        let lit = lit_slots(&frame);
+        let group = ROW_GROUPS[0];
+        assert!(lit.contains(&(group[0] as usize)));
+        assert!(!lit.contains(&(group[group.len() - 1] as usize)));
+    }
+
+    #[test]
+    fn audiobar_is_delay_line_of_band1() {
+        let mut engine = MusicEngine::new(4, [255, 0, 0], false);
+        let mut bands = [0u16; 23];
+        bands[1] = 100;
+        let frame1 = engine.frame(&bands);
+        // Current level shows in group 0 only.
+        assert!(lit_slots(&frame1).contains(&(AUDIOBAR_LINES[0][0][0] as usize)));
+        assert!(!lit_slots(&frame1).contains(&(AUDIOBAR_LINES[1][0][0] as usize)));
+        // Next (silent) frame: level has delayed into group 1.
+        let frame2 = engine.frame(&[0; 23]);
+        assert!(!lit_slots(&frame2).contains(&(AUDIOBAR_LINES[0][0][0] as usize)));
+        assert!(lit_slots(&frame2).contains(&(AUDIOBAR_LINES[1][0][0] as usize)));
     }
 
     #[test]
     fn blooms_spawn_on_loud_and_expire() {
         let mut engine = MusicEngine::new(5, [0, 255, 0], false);
+        let mut bands = [0u16; 23];
+        bands[1] = 100;
+        bands[2] = 100;
         let mut lit_any = false;
         for _ in 0..40 {
-            let frame = engine.frame(&[100; 23]);
+            let frame = engine.frame(&bands);
             lit_any |= !lit_slots(&frame).is_empty();
         }
         assert!(lit_any, "blooms should light keys on loud input");
         let mut dark = false;
-        for _ in 0..(BLOOM_MAX_AGE as usize + 2) {
+        for _ in 0..30 {
             let frame = engine.frame(&[0; 23]);
             dark = lit_slots(&frame).is_empty();
             if dark {
@@ -586,62 +840,69 @@ mod tests {
     }
 
     #[test]
-    fn happy_lights_scattered_keys() {
+    fn happy_prefix_fill() {
         let mut engine = MusicEngine::new(6, [255, 0, 0], false);
         let mut bands = [0u16; 23];
-        bands[0] = 100;
+        bands[1] = 100;
         let frame = engine.frame(&bands);
         let lit = lit_slots(&frame);
-        // First happy group (bands[0] maps to group 0) partially lit, none
-        // from the last group (band for group 2 is silent).
-        assert!(!lit.is_empty());
-        assert!(lit.len() <= HAPPY_GROUPS[0].len());
+        let line0: usize = HAPPY_LINES[0].iter().map(|sub| sub.len()).sum();
+        assert_eq!(lit.len(), line0);
+        assert!(lit.contains(&(HAPPY_LINES[0][0][0] as usize)));
     }
 
     #[test]
-    fn falling_notes_spawn_on_rising_edge_and_fall() {
-        let mut engine = MusicEngine::new(8, [255, 0, 0], false);
+    fn falling_notes_flash_then_spawn() {
+        let mut engine = MusicEngine::new(7, [255, 0, 0], false);
+        // Rising edge on band 2 above 59: the trigger fires on the
+        // frame the rising flag flips back while still above 59.
         let mut bands = [0u16; 23];
-        bands[0] = 80;
-        let first = engine.frame(&bands);
-        let lit_first = lit_slots(&first);
-        assert!(!lit_first.is_empty(), "rising edge should spawn a note");
-        // Note spawns at the top of group 0.
-        assert!(lit_first.contains(&(STREAM_GROUPS[0][0] as usize)));
-
-        let mut moved = false;
-        for _ in 0..3 {
+        bands[2] = 30;
+        engine.frame(&bands);
+        bands[2] = 80;
+        engine.frame(&bands);
+        let flash1 = engine.frame(&bands);
+        assert_eq!(
+            lit_slots(&flash1).len(),
+            126,
+            "trigger should flash all keys"
+        );
+        let flash2 = engine.frame(&bands);
+        assert_eq!(lit_slots(&flash2).len(), 126);
+        // Notes then spawn in group 1 (driven by band 2) and travel.
+        let mut saw_note = false;
+        for _ in 0..10 {
             let frame = engine.frame(&bands);
-            if !lit_slots(&frame).contains(&(STREAM_GROUPS[0][0] as usize)) {
-                moved = true;
+            if !lit_slots(&frame).is_empty() {
+                saw_note = true;
             }
         }
-        assert!(moved, "note should fall away from the group top");
+        assert!(saw_note, "notes should appear after the flash");
     }
 
     #[test]
-    fn falling_notes_do_not_retrigger_without_rising_edge() {
+    fn sparkle_fall_activates_on_loud_band() {
         let mut engine = MusicEngine::new(8, [255, 0, 0], false);
-        let bands = [80; 23];
-        for _ in 0..30 {
-            engine.frame(&bands);
+        let mut bands = [0u16; 23];
+        bands[1] = 40;
+        engine.frame(&bands);
+        bands[1] = 100;
+        let mut lit_any = false;
+        for _ in 0..20 {
+            let frame = engine.frame(&bands);
+            lit_any |= !lit_slots(&frame).is_empty();
         }
-        // All spawned notes fall out of their groups and expire.
-        let frame = engine.frame(&bands);
-        assert!(
-            lit_slots(&frame).is_empty(),
-            "held level must not retrigger notes: {:?}",
-            lit_slots(&frame)
-        );
+        assert!(lit_any, "sparkle fall should light keys on loud input");
     }
 
     #[test]
-    fn sine_sweep_lights_a_window_and_moves() {
+    fn sine_wave_lights_a_wave_and_moves() {
         let mut engine = MusicEngine::new(9, [255, 0, 0], false);
-        let bands = [60; 23];
+        let mut bands = [0u16; 23];
+        bands[1] = 80;
         let first = engine.frame(&bands);
         let lit = lit_slots(&first);
-        assert!(!lit.is_empty() && lit.len() <= 11, "sweep window: {lit:?}");
+        assert!(!lit.is_empty() && lit.len() <= 30, "wave keys: {lit:?}");
         let mut moved = false;
         for _ in 0..20 {
             let frame = engine.frame(&bands);
@@ -650,7 +911,7 @@ mod tests {
                 break;
             }
         }
-        assert!(moved, "sweep position should move");
+        assert!(moved, "wave phase should advance");
     }
 
     #[test]
@@ -658,11 +919,9 @@ mod tests {
         let mut engine = MusicEngine::new(10, [255, 0, 0], false);
         let first = engine.frame(&[0; 23]);
         let lit_first = lit_slots(&first);
-        assert!(
-            lit_first.len() <= 3,
-            "chase lights head plus trail: {lit_first:?}"
-        );
+        assert_eq!(lit_first.len(), 1, "chase lights exactly one key");
         let second = engine.frame(&[0; 23]);
+        assert_eq!(lit_slots(&second).len(), 1);
         assert_ne!(lit_slots(&second), lit_first);
     }
 
@@ -675,6 +934,24 @@ mod tests {
     }
 
     #[test]
+    fn mode_switch_takes_effect_immediately() {
+        let mut engine = MusicEngine::new(0, [255, 0, 0], false);
+        let _ = engine.frame(&[50; 23]);
+        engine.mode = 3;
+        let frame = engine.frame(&[50; 23]);
+        assert_eq!(lit_slots(&frame).len(), 126);
+        // Non-colorful single mode scales base color by level/100.
+        assert!(frame.chunks(3).all(|t| t == [127, 0, 0]));
+    }
+
+    #[test]
+    fn mode_names_cover_all_modes() {
+        assert_eq!(MODE_NAMES.len(), 11);
+        assert_eq!(MODE_NAMES[5], "Blooms");
+        assert_eq!(MODE_NAMES[10], "Chase");
+    }
+
+    #[test]
     fn smoothness_is_clamped() {
         let engine = MusicEngine::with_smoothness(4, [0, 0, 0], false, 99);
         assert_eq!(engine.smoothness, SMOOTHNESS_MAX);
@@ -683,20 +960,21 @@ mod tests {
     }
 
     #[test]
-    fn mode_switch_takes_effect_immediately() {
-        let mut engine = MusicEngine::new(0, [255, 0, 0], false);
-        let _ = engine.frame(&[50; 23]);
-        engine.mode = 3;
-        let frame = engine.frame(&[50; 23]);
-        assert_eq!(lit_slots(&frame).len(), 126);
-        assert!(frame.chunks(3).all(|t| t == [255, 0, 0]));
-    }
-
-    #[test]
-    fn mode_names_cover_all_builder_modes() {
-        assert_eq!(MODE_NAMES.len(), 11);
-        assert_eq!(MODE_NAMES[0], "Streams");
-        assert_eq!(MODE_NAMES[10], "Chase");
+    fn colorful_gradient_is_smooth_and_varies() {
+        let engine = MusicEngine::new(0, [0, 0, 0], true);
+        let a = engine.key_color(0);
+        let b = engine.key_color(1);
+        let far = engine.key_color(60);
+        // Adjacent slots interpolate (small per-channel steps)...
+        for ch in 0..3 {
+            assert!(
+                (a[ch] as i32 - b[ch] as i32).abs() <= 20,
+                "adjacent colors should be close: {a:?} vs {b:?}"
+            );
+        }
+        // ...while distant slots differ.
+        assert_ne!(a, far);
+        assert_ne!(engine.rng, 0);
     }
 
     #[test]

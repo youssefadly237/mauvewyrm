@@ -108,7 +108,7 @@ impl Workspace {
             music_gain_index: 5,
             music_smoothness: k::k681::music::engine::SMOOTHNESS_DEFAULT,
             music_color: [0, 255, 0],
-            music_colorful: false,
+            music_colorful: true,
             music_sink: None,
             music_sink_open: false,
             music_sink_closed_at: None,

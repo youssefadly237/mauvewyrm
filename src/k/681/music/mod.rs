@@ -23,14 +23,11 @@ pub const BAND_EDGES_HZ: [u16; 23] = [
 /// FFT size used for band analysis.
 pub const FFT_SIZE: usize = 2048;
 
-/// Band levels from one window of mono samples, `0..=100` per band.
-///
-/// The window is Hann-applied before the FFT (suppressing the spectral
-/// leakage a rectangular window sprays into quiet bands). Each band reads
-/// the peak magnitude inside its `[edge, next_edge)` range, normalised by
-/// the Hann coherent gain (`N/4` for a full-scale sine) and square-root
-/// compressed, so quiet passages stay visible without loud ones clipping
-/// everything to `100`.
+/// Band levels from one window of mono samples, `0..=100` per band,
+/// using the same approach as the built-in music analysis: rectangular FFT over
+/// int16-scale samples, per-band `int(20 * sqrt(power[bin] / 32767^2))`
+/// at the band-edge bin, then `* gain` (truncated) clamped to `100`.
+/// Bands above Nyquist read 0.
 pub fn band_levels(samples: &[f32], sample_rate: u32, gain: f32) -> [u16; 23] {
     let mut levels = [0u16; 23];
     if samples.is_empty() || sample_rate == 0 {
@@ -41,46 +38,33 @@ pub fn band_levels(samples: &[f32], sample_rate: u32, gain: f32) -> [u16; 23] {
         n /= 2;
     }
     let offset = samples.len() - n;
-    let windowed: Vec<f32> = samples[offset..]
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            let hann = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (n - 1) as f32).cos());
-            s * hann
-        })
-        .collect();
-    let mags = fft_magnitudes(&windowed);
-    let half = n / 2;
-    let coherent_gain = n as f32 / 4.0;
+    let scaled: Vec<f32> = samples[offset..].iter().map(|s| s * 32767.0).collect();
+    let mags = fft_magnitudes(&scaled);
     for (i, edge) in BAND_EDGES_HZ.iter().enumerate() {
-        let start = (n * (*edge as usize) / sample_rate as usize).min(half);
-        let end_edge = if i + 1 < BAND_EDGES_HZ.len() {
-            BAND_EDGES_HZ[i + 1] as usize
-        } else {
-            20_000
-        };
-        let end = (n * end_edge / sample_rate as usize).min(half);
-        if start >= end {
+        if (*edge as u32) > sample_rate / 2 {
             continue;
         }
-        let peak = mags[start..end].iter().copied().fold(0.0f32, f32::max);
-        let amp = (peak * gain / coherent_gain).max(0.0);
-        levels[i] = (amp.sqrt() * 100.0).round().clamp(0.0, 100.0) as u16;
+        let bin = n * (*edge as usize) / sample_rate as usize;
+        if bin >= mags.len() {
+            continue;
+        }
+        let power = mags[bin] as f64 * mags[bin] as f64;
+        let raw = (20.0 * (power / (32767.0 * 32767.0)).sqrt()) as i32;
+        let scaled_level = (raw as f32 * gain) as i32;
+        levels[i] = scaled_level.clamp(0, 100) as u16;
     }
     levels
 }
 
-/// Smooth band levels over time: attacks are instant, releases decay by
-/// at most 1/4 of the current value per frame (minimum step 3), so peaks
-/// fall smoothly instead of flickering without lagging the audio.
-pub fn smooth_levels(prev: &[u16; 23], target: &[u16; 23]) -> [u16; 23] {
+/// Smoothness moving average over the most recent band frames: each band
+/// is the sum of the stored frames divided by `smoothness` (zero-padded
+/// at startup, so levels ramp up over the first `smoothness` frames).
+pub fn moving_average(frames: &[[u16; 23]], smoothness: u8) -> [u16; 23] {
+    let window = smoothness.max(1) as u32;
     let mut out = [0u16; 23];
-    for i in 0..23 {
-        out[i] = if target[i] >= prev[i] {
-            target[i]
-        } else {
-            prev[i].saturating_sub((prev[i] / 4).max(3)).max(target[i])
-        };
+    for band in 0..23 {
+        let sum: u32 = frames.iter().map(|f| f[band] as u32).sum();
+        out[band] = (sum / window).min(100) as u16;
     }
     out
 }
@@ -407,23 +391,23 @@ mod tests {
 
     #[test]
     fn sine_peaks_in_expected_band() {
-        // 440 Hz at 48 kHz: band starting at 440 Hz is index 8.
-        let samples = sine(440.0, 48000, FFT_SIZE, 0.5);
+        // Tone exactly at FFT bin 18 (the 440 Hz band's edge bin):
+        // rectangular-window leakage is zero at other bins, so band 8
+        // alone saturates.
+        let freq = 48000.0 * 18.0 / FFT_SIZE as f32;
+        let samples = sine(freq, 48000, FFT_SIZE, 0.5);
         let levels = band_levels(&samples, 48000, 1.0);
-        let peak = levels
-            .iter()
-            .enumerate()
-            .max_by_key(|&(_, &l)| l)
-            .map(|(i, _)| i)
-            .unwrap();
-        assert_eq!(peak, 8, "levels: {levels:?}");
-        assert!(levels[8] >= 50, "440 Hz band should be strong: {levels:?}");
+        assert_eq!(levels[8], 100, "levels: {levels:?}");
+        assert!(
+            levels.iter().enumerate().all(|(i, &l)| i == 8 || l < 50),
+            "other bands should stay low: {levels:?}"
+        );
     }
 
     #[test]
     fn quiet_sine_still_reads_nonzero() {
-        // Real-world audio is far below full scale; raw magnitudes keep
-        // quiet signals visible instead of rounding to zero.
+        // At int16 scale even a quiet tone's band magnitude is large;
+        // the analysis saturates such bands to 100.
         let samples = sine(440.0, 48000, FFT_SIZE, 0.02);
         let levels = band_levels(&samples, 48000, 1.0);
         assert!(levels[8] > 0, "quiet tone should read: {levels:?}");
@@ -431,25 +415,24 @@ mod tests {
 
     #[test]
     fn gain_scales_levels() {
-        let samples = sine(440.0, 48000, FFT_SIZE, 0.1);
+        // Very quiet tone so neither gain saturates the 100 clamp.
+        let samples = sine(440.0, 48000, FFT_SIZE, 0.002);
         let lo = band_levels(&samples, 48000, 0.5)[8] as i32;
         let hi = band_levels(&samples, 48000, 2.0)[8] as i32;
         assert!(
-            hi * 2 > lo * 3,
-            "gain 2.0 vs 0.5 should raise the (compressed) level: lo={lo} hi={hi}"
+            hi > lo,
+            "gain 2.0 vs 0.5 should raise the level: lo={lo} hi={hi}"
         );
     }
 
     #[test]
-    fn smoothing_attacks_instantly_and_decays_gradually() {
-        let mut prev = [0u16; 23];
-        prev[3] = 100;
-        let mut target = [0u16; 23];
-        target[3] = 0;
-        target[5] = 40;
-        let out = smooth_levels(&prev, &target);
-        assert_eq!(out[5], 40, "attack should be instant");
-        assert!(out[3] >= 70, "release should decay gradually: {}", out[3]);
+    fn moving_average_zero_pads_at_startup() {
+        let one = [[100u16; 23]];
+        assert_eq!(moving_average(&one, 4)[0], 25);
+        let two = [[100u16; 23], [0u16; 23]];
+        assert_eq!(moving_average(&two, 4)[0], 25);
+        let four = [[100u16; 23]; 4];
+        assert_eq!(moving_average(&four, 4)[0], 100);
     }
 
     #[test]
