@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-cpal = "0.18.2"
+cpal = { version = "0.18.2", features = ["pipewire"] }
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
 hidapi = "2.6.7"

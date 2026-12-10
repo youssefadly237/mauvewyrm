@@ -1,6 +1,6 @@
-//! Music colour frames: host audio capture and band analysis.
+//! Music color frames: host audio capture and band analysis.
 //!
-//! The keyboard renders whatever colour frames it receives; all audio
+//! The keyboard renders whatever color frames it receives; all audio
 //! analysis happens here. A frame is one RGB triplet per key slot
 //! ([`super::protocol::MUSIC_FRAME_LEN`] bytes), streamed while active.
 
@@ -8,6 +8,7 @@
 
 pub mod engine;
 pub mod layouts;
+pub mod streamer;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, mpsc};
@@ -22,8 +23,14 @@ pub const BAND_EDGES_HZ: [u16; 23] = [
 /// FFT size used for band analysis.
 pub const FFT_SIZE: usize = 2048;
 
-/// Band levels from one window of mono samples, normalised to `0..=100`
-/// per band (full-scale sine at gain 1.0 reads 100 in its band).
+/// Band levels from one window of mono samples, `0..=100` per band.
+///
+/// The window is Hann-applied before the FFT (suppressing the spectral
+/// leakage a rectangular window sprays into quiet bands). Each band reads
+/// the peak magnitude inside its `[edge, next_edge)` range, normalised by
+/// the Hann coherent gain (`N/4` for a full-scale sine) and square-root
+/// compressed, so quiet passages stay visible without loud ones clipping
+/// everything to `100`.
 pub fn band_levels(samples: &[f32], sample_rate: u32, gain: f32) -> [u16; 23] {
     let mut levels = [0u16; 23];
     if samples.is_empty() || sample_rate == 0 {
@@ -34,16 +41,48 @@ pub fn band_levels(samples: &[f32], sample_rate: u32, gain: f32) -> [u16; 23] {
         n /= 2;
     }
     let offset = samples.len() - n;
-    let mags = fft_magnitudes(&samples[offset..]);
+    let windowed: Vec<f32> = samples[offset..]
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let hann = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (n - 1) as f32).cos());
+            s * hann
+        })
+        .collect();
+    let mags = fft_magnitudes(&windowed);
+    let half = n / 2;
+    let coherent_gain = n as f32 / 4.0;
     for (i, edge) in BAND_EDGES_HZ.iter().enumerate() {
-        let bin = n * (*edge as usize) / sample_rate as usize;
-        if bin >= n / 2 || bin >= mags.len() {
+        let start = (n * (*edge as usize) / sample_rate as usize).min(half);
+        let end_edge = if i + 1 < BAND_EDGES_HZ.len() {
+            BAND_EDGES_HZ[i + 1] as usize
+        } else {
+            20_000
+        };
+        let end = (n * end_edge / sample_rate as usize).min(half);
+        if start >= end {
             continue;
         }
-        let level = (mags[bin] * gain * 200.0 / n as f32).round();
-        levels[i] = level.clamp(0.0, 100.0) as u16;
+        let peak = mags[start..end].iter().copied().fold(0.0f32, f32::max);
+        let amp = (peak * gain / coherent_gain).max(0.0);
+        levels[i] = (amp.sqrt() * 100.0).round().clamp(0.0, 100.0) as u16;
     }
     levels
+}
+
+/// Smooth band levels over time: attacks are instant, releases decay by
+/// at most 1/4 of the current value per frame (minimum step 3), so peaks
+/// fall smoothly instead of flickering without lagging the audio.
+pub fn smooth_levels(prev: &[u16; 23], target: &[u16; 23]) -> [u16; 23] {
+    let mut out = [0u16; 23];
+    for i in 0..23 {
+        out[i] = if target[i] >= prev[i] {
+            target[i]
+        } else {
+            prev[i].saturating_sub((prev[i] / 4).max(3)).max(target[i])
+        };
+    }
+    out
 }
 
 /// Iterative radix-2 FFT magnitudes (first half spectrum).
@@ -118,10 +157,138 @@ pub fn list_input_devices() -> Vec<String> {
     }
 }
 
+/// One output sink whose monitor source can be captured.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SinkInfo {
+    /// PulseAudio/PipeWire sink name (its monitor is `<name>.monitor`).
+    pub name: String,
+    /// Human-readable description.
+    pub description: String,
+    /// Whether this is the current default sink.
+    pub is_default: bool,
+}
+
+/// Available output sinks (cpal output devices on Linux/Windows;
+/// empty elsewhere or when unavailable).
+pub fn list_output_sinks() -> Vec<SinkInfo> {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        cpal_output_sinks()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Name of the current default output sink, if any.
+pub fn default_output_sink() -> Option<String> {
+    list_output_sinks()
+        .into_iter()
+        .find(|s| s.is_default)
+        .map(|s| s.name)
+}
+
+/// Output devices as seen by cpal (used on Windows, where opening an
+/// input stream on an output device enables WASAPI loopback).
+fn cpal_output_sinks() -> Vec<SinkInfo> {
+    use cpal::traits::HostTrait;
+    let host = cpal::default_host();
+    let default_name = host.default_output_device().map(|d| d.to_string());
+    match host.output_devices() {
+        Ok(devices) => devices
+            .map(|d| {
+                let name = d.to_string();
+                SinkInfo {
+                    is_default: default_name.as_deref() == Some(name.as_str()),
+                    description: String::new(),
+                    name,
+                }
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Open a cpal input stream on `device` (a microphone normally; on
+/// Windows passing an output device gives WASAPI loopback capture of
+/// the rendered mix) feeding mono samples into `shared`.
+fn open_cpal_stream(
+    device: cpal::Device,
+    supported: cpal::SupportedStreamConfig,
+    shared: Arc<Shared>,
+) -> Result<(mpsc::Sender<()>, JoinHandle<()>, u32), String> {
+    use cpal::traits::{DeviceTrait, StreamTrait};
+    let sample_rate = supported.sample_rate();
+    let channels = supported.channels() as usize;
+    let push_to_ring = move |shared: &Shared, samples: &[f32]| {
+        let mut ring = shared.ring.lock().unwrap();
+        for frame in samples.chunks(channels.max(1)) {
+            if frame.is_empty() {
+                continue;
+            }
+            let mono: f32 = frame.iter().sum::<f32>() / frame.len() as f32;
+            if ring.len() >= RING_CAP {
+                ring.pop_front();
+            }
+            ring.push_back(mono);
+        }
+    };
+    let stream = match supported.sample_format() {
+        cpal::SampleFormat::F32 => {
+            let s = Arc::clone(&shared);
+            device.build_input_stream(
+                supported.config(),
+                move |data: &[f32], _| push_to_ring(&s, data),
+                |e| eprintln!("audio capture error: {e}"),
+                None,
+            )
+        }
+        cpal::SampleFormat::I16 => {
+            let s = Arc::clone(&shared);
+            device.build_input_stream(
+                supported.config(),
+                move |data: &[i16], _| {
+                    let floats: Vec<f32> = data.iter().map(|s| *s as f32 / 32768.0).collect();
+                    push_to_ring(&s, &floats);
+                },
+                |e| eprintln!("audio capture error: {e}"),
+                None,
+            )
+        }
+        cpal::SampleFormat::U16 => {
+            let s = Arc::clone(&shared);
+            device.build_input_stream(
+                supported.config(),
+                move |data: &[u16], _| {
+                    let floats: Vec<f32> = data
+                        .iter()
+                        .map(|s| (*s as f32 - 32768.0) / 32768.0)
+                        .collect();
+                    push_to_ring(&s, &floats);
+                },
+                |e| eprintln!("audio capture error: {e}"),
+                None,
+            )
+        }
+        fmt => return Err(format!("unsupported sample format: {fmt:?}")),
+    }
+    .map_err(|e| e.to_string())?;
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let handle = std::thread::spawn(move || {
+        if let Err(e) = stream.play() {
+            eprintln!("audio capture start failed: {e}");
+            return;
+        }
+        let _ = stop_rx.recv();
+    });
+    Ok((stop_tx, handle, sample_rate))
+}
+
 impl AudioCapture {
     /// Start capturing from `device_name` (system default when `None`).
     pub fn start(device_name: Option<&str>) -> Result<Self, String> {
-        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        use cpal::traits::{DeviceTrait, HostTrait};
 
         let host = cpal::default_host();
         let device = match device_name {
@@ -134,92 +301,62 @@ impl AudioCapture {
                 .default_input_device()
                 .ok_or_else(|| "no default input device".to_string())?,
         };
-        let config = device.default_input_config().map_err(|e| e.to_string())?;
-        let sample_rate = config.sample_rate();
-        let channels = config.channels() as usize;
-
+        let supported = device.default_input_config().map_err(|e| e.to_string())?;
         let shared = Arc::new(Shared {
             ring: Mutex::new(VecDeque::with_capacity(RING_CAP)),
         });
-        let callback_shared = Arc::clone(&shared);
-        let push_mono = move |samples: &[f32]| {
-            let mut ring = callback_shared.ring.lock().unwrap();
-            for frame in samples.chunks(channels.max(1)) {
-                let mono: f32 = frame.iter().sum::<f32>() / frame.len() as f32;
-                if ring.len() >= RING_CAP {
-                    ring.pop_front();
-                }
-                ring.push_back(mono);
-            }
-        };
-
-        let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => device.build_input_stream(
-                config.config(),
-                move |data: &[f32], _| push_mono(data),
-                |e| eprintln!("audio capture error: {e}"),
-                None,
-            ),
-            cpal::SampleFormat::I16 => {
-                let shared2 = Arc::clone(&shared);
-                device.build_input_stream(
-                    config.config(),
-                    move |data: &[i16], _| {
-                        let floats: Vec<f32> = data.iter().map(|s| *s as f32 / 32768.0).collect();
-                        let mut ring = shared2.ring.lock().unwrap();
-                        for frame in floats.chunks(channels.max(1)) {
-                            let mono: f32 = frame.iter().sum::<f32>() / frame.len() as f32;
-                            if ring.len() >= RING_CAP {
-                                ring.pop_front();
-                            }
-                            ring.push_back(mono);
-                        }
-                    },
-                    |e| eprintln!("audio capture error: {e}"),
-                    None,
-                )
-            }
-            cpal::SampleFormat::U16 => {
-                let shared2 = Arc::clone(&shared);
-                device.build_input_stream(
-                    config.config(),
-                    move |data: &[u16], _| {
-                        let floats: Vec<f32> = data
-                            .iter()
-                            .map(|s| (*s as f32 - 32768.0) / 32768.0)
-                            .collect();
-                        let mut ring = shared2.ring.lock().unwrap();
-                        for frame in floats.chunks(channels.max(1)) {
-                            let mono: f32 = frame.iter().sum::<f32>() / frame.len() as f32;
-                            if ring.len() >= RING_CAP {
-                                ring.pop_front();
-                            }
-                            ring.push_back(mono);
-                        }
-                    },
-                    |e| eprintln!("audio capture error: {e}"),
-                    None,
-                )
-            }
-            fmt => return Err(format!("unsupported sample format: {fmt:?}")),
-        }
-        .map_err(|e| e.to_string())?;
-
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
-        let handle = std::thread::spawn(move || {
-            if let Err(e) = stream.play() {
-                eprintln!("audio capture start failed: {e}");
-                return;
-            }
-            let _ = stop_rx.recv();
-        });
-
+        let (stop_tx, handle, sample_rate) =
+            open_cpal_stream(device, supported, Arc::clone(&shared))?;
         Ok(Self {
             stop: Some(stop_tx),
             handle: Some(handle),
             shared,
             sample_rate,
         })
+    }
+
+    /// Start capturing an output sink (what the user hears, e.g.
+    /// Spotify): WASAPI loopback on Windows, monitor capture on Linux
+    /// via cpal's PipeWire backend (an input stream on the output
+    /// device). `None` captures the default sink.
+    pub fn start_sink(sink: Option<&str>) -> Result<Self, String> {
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            let _ = sink;
+            Err("output sink capture is only supported on Linux and Windows".to_string())
+        }
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            use cpal::traits::{DeviceTrait, HostTrait};
+
+            let host = cpal::default_host();
+            #[cfg(target_os = "linux")]
+            if host.id() != cpal::HostId::PipeWire {
+                return Err("output sink capture needs the PipeWire backend".to_string());
+            }
+            let device = match sink {
+                Some(name) => host
+                    .output_devices()
+                    .map_err(|e| e.to_string())?
+                    .find(|d| d.to_string() == name)
+                    .ok_or_else(|| format!("output device not found: {name}"))?,
+                None => host
+                    .default_output_device()
+                    .ok_or_else(|| "no default output device".to_string())?,
+            };
+            let supported = device.default_output_config().map_err(|e| e.to_string())?;
+            let shared = Arc::new(Shared {
+                ring: Mutex::new(VecDeque::with_capacity(RING_CAP)),
+            });
+            let (stop_tx, handle, sample_rate) =
+                open_cpal_stream(device, supported, Arc::clone(&shared))?;
+            Ok(Self {
+                stop: Some(stop_tx),
+                handle: Some(handle),
+                shared,
+                sample_rate,
+            })
+        }
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -280,9 +417,16 @@ mod tests {
             .map(|(i, _)| i)
             .unwrap();
         assert_eq!(peak, 8, "levels: {levels:?}");
-        // 440 Hz falls between bins 18/19, so the edge bin reads a
-        // leakage-reduced magnitude rather than the peak bin.
-        assert!(levels[8] >= 10, "440 Hz band should be strong: {levels:?}");
+        assert!(levels[8] >= 50, "440 Hz band should be strong: {levels:?}");
+    }
+
+    #[test]
+    fn quiet_sine_still_reads_nonzero() {
+        // Real-world audio is far below full scale; raw magnitudes keep
+        // quiet signals visible instead of rounding to zero.
+        let samples = sine(440.0, 48000, FFT_SIZE, 0.02);
+        let levels = band_levels(&samples, 48000, 1.0);
+        assert!(levels[8] > 0, "quiet tone should read: {levels:?}");
     }
 
     #[test]
@@ -291,9 +435,46 @@ mod tests {
         let lo = band_levels(&samples, 48000, 0.5)[8] as i32;
         let hi = band_levels(&samples, 48000, 2.0)[8] as i32;
         assert!(
-            hi > lo * 3,
-            "gain 2.0 on 0.5 should roughly quadruple: lo={lo} hi={hi}"
+            hi * 2 > lo * 3,
+            "gain 2.0 vs 0.5 should raise the (compressed) level: lo={lo} hi={hi}"
         );
+    }
+
+    #[test]
+    fn smoothing_attacks_instantly_and_decays_gradually() {
+        let mut prev = [0u16; 23];
+        prev[3] = 100;
+        let mut target = [0u16; 23];
+        target[3] = 0;
+        target[5] = 40;
+        let out = smooth_levels(&prev, &target);
+        assert_eq!(out[5], 40, "attack should be instant");
+        assert!(out[3] >= 70, "release should decay gradually: {}", out[3]);
+    }
+
+    #[test]
+    #[ignore]
+    fn debug_capture_default_sink() {
+        match AudioCapture::start_sink(None) {
+            Ok(cap) => {
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                let captured = cap.shared.ring.lock().unwrap().len();
+                eprintln!(
+                    "default sink capture: {captured} samples buffered, rate {}",
+                    cap.sample_rate()
+                );
+                eprintln!("levels: {:?}", cap.levels(1.0));
+            }
+            Err(e) => eprintln!("start_sink error: {e}"),
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn debug_list_input_devices() {
+        for name in list_input_devices() {
+            eprintln!("input device: {name}");
+        }
     }
 
     #[test]

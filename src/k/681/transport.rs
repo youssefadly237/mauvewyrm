@@ -89,8 +89,7 @@ pub fn exchange(cmd: Command, param: u8, pages: u8, page: u8, plen: u16) -> Resu
     Ok(response)
 }
 
-fn write_command(cmd: Command, param: u8, data: &[u8]) -> Result<()> {
-    let dev = open()?;
+fn build_write_request(cmd: Command, param: u8, data: &[u8]) -> Vec<u8> {
     let mut request = vec![0u8; PACKET_LEN];
     request[HDR_REPORT_ID] = REPORT_ID;
     request[HDR_COMMAND] = cmd.write_byte();
@@ -103,6 +102,12 @@ fn write_command(cmd: Command, param: u8, data: &[u8]) -> Result<()> {
     request[HDR_LENGTH_LO] = length_lo;
     request[HDR_LENGTH_HI] = length_hi;
     request[HEADER_LEN..HEADER_LEN + data.len()].copy_from_slice(data);
+    request
+}
+
+fn write_command(cmd: Command, param: u8, data: &[u8]) -> Result<()> {
+    let dev = open()?;
+    let request = build_write_request(cmd, param, data);
 
     dev.send_feature_report(&request)
         .map_err(|e| TransportError::Hid(e.to_string()))?;
@@ -336,6 +341,33 @@ pub fn write_music_frame(data: &[u8]) -> Result<()> {
         return Err(TransportError::InvalidReport);
     }
     write_command(Command::ScreenParam, PARAM_NONE, data)
+}
+
+/// Persistent-connection music frame writer for streaming.
+///
+/// Unlike [`write_music_frame`] (which opens the device, sleeps 50ms, and
+/// reads a response per call, fine for one-off writes), this keeps the
+/// device open and sends frames fire-and-forget, so a stream can run at
+/// full frame rate without the per-frame open/sleep overhead.
+pub struct MusicWriter {
+    dev: hidapi::HidDevice,
+}
+
+impl MusicWriter {
+    pub fn open() -> Result<Self> {
+        Ok(Self { dev: open()? })
+    }
+
+    pub fn write_frame(&self, data: &[u8]) -> Result<()> {
+        if data.len() != MUSIC_FRAME_LEN {
+            return Err(TransportError::InvalidReport);
+        }
+        let request = build_write_request(Command::ScreenParam, PARAM_NONE, data);
+        self.dev
+            .send_feature_report(&request)
+            .map_err(|e| TransportError::Hid(e.to_string()))?;
+        Ok(())
+    }
 }
 
 pub fn reset_to_factory() -> Result<()> {
