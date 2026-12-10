@@ -929,13 +929,6 @@ fn device_row(
             let workspace = workspace.clone();
             move |_event, _window, cx| {
                 workspace.update(cx, |ws, cx| {
-                    if device != ws.active_device {
-                        let was_streaming = ws.music_streamer.is_some();
-                        ws.stop_music();
-                        if was_streaming {
-                            ws.status = "Music stopped".to_string();
-                        }
-                    }
                     ws.active_device = device;
                     ws.active_tab = DeviceTab::Preview;
                     cx.notify();
