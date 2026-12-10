@@ -3,8 +3,8 @@ mod m;
 
 use gpui::prelude::*;
 use gpui::{
-    Application, Bounds, Context, Entity, InteractiveElement, IntoElement, Render, RenderOnce,
-    SharedString, Styled, Timer, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size,
+    Bounds, Context, Entity, InteractiveElement, IntoElement, Render, RenderOnce, SharedString,
+    Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -293,7 +293,7 @@ impl Render for RootView {
                                                                         format!("Error: {err}")
                                                                     }
                                                                 };
-                                                                    let _ = workspace.update(
+                                                                    workspace.update(
                                                                         cx,
                                                                         |ws, cx| {
                                                                             ws.status = msg;
@@ -703,7 +703,7 @@ fn capture_flash_row(workspace: Entity<Workspace>) -> impl IntoElement {
                                         matrix.len(),
                                         rgb.len()
                                     );
-                                    let _ = workspace_bg.update(cx, |ws, cx| {
+                                    workspace_bg.update(cx, |ws, cx| {
                                         if let Some(idx) = ws.selected_profile {
                                             if idx < ws.profiles.len() {
                                                 ws.profiles[idx].led = led;
@@ -725,7 +725,7 @@ fn capture_flash_row(workspace: Entity<Workspace>) -> impl IntoElement {
                                 (_, Err(e), _) => format!("Error: {e}"),
                                 (_, _, Err(e)) => format!("Error: {e}"),
                             };
-                            let _ = workspace_bg.update(cx, |ws, cx| {
+                            workspace_bg.update(cx, |ws, cx| {
                                 ws.status = msg;
                                 cx.notify();
                             });
@@ -791,7 +791,7 @@ fn capture_flash_row(workspace: Entity<Workspace>) -> impl IntoElement {
                                 }
                                 None => "Selected profile has no stored data".to_string(),
                             };
-                            let _ = workspace_bg.update(cx, |ws, cx| {
+                            workspace_bg.update(cx, |ws, cx| {
                                 ws.status = msg;
                                 cx.notify();
                             });
@@ -825,7 +825,7 @@ fn factory_reset_button(workspace: Entity<Workspace>) -> impl IntoElement {
                             Ok(()) => "Factory reset complete".to_string(),
                             Err(e) => format!("Reset error: {e}"),
                         };
-                        let _ = workspace_bg.update(cx, |ws, cx| {
+                        workspace_bg.update(cx, |ws, cx| {
                             ws.status = msg;
                             cx.notify();
                         });
@@ -836,7 +836,7 @@ fn factory_reset_button(workspace: Entity<Workspace>) -> impl IntoElement {
 }
 
 fn main() {
-    let app = Application::new();
+    let app = gpui_platform::application();
     app.run(|cx: &mut gpui::App| {
         let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
         cx.open_window(
@@ -856,14 +856,16 @@ fn main() {
                 let handle = view.clone();
                 window
                     .spawn(cx, async move |cx| {
-                        Timer::after(std::time::Duration::from_millis(250)).await;
-                        let _ = handle.update(cx, |_, cx| cx.notify());
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(250))
+                            .await;
+                        handle.update(cx, |_, cx| cx.notify());
                     })
                     .detach();
                 view
             },
         )
-        .unwrap();
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 }
