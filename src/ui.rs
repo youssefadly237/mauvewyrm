@@ -10,6 +10,21 @@ use crate::theme;
 use gpui::prelude::*;
 use gpui::{Entity, IntoElement, SharedString, Styled, px};
 
+/// Bordered section card with a heading, for grouping related controls.
+pub fn group(title: &str, content: impl IntoElement) -> impl IntoElement {
+    gpui::div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded_sm()
+        .bg(theme::COLOR_BG_SIDEBAR)
+        .border_1()
+        .border_color(theme::COLOR_BORDER)
+        .child(section_label(title))
+        .child(content)
+}
+
 /// Muted small section heading.
 pub fn section_label(text: &str) -> impl IntoElement {
     gpui::div()
@@ -48,6 +63,41 @@ pub fn button(
         })
 }
 
+/// Dropdown field: label on the left, open/closed arrow on the right edge.
+pub fn dropdown_button(
+    id: String,
+    label: String,
+    open: bool,
+    workspace: Entity<Workspace>,
+    apply: impl Fn(&mut Workspace) + 'static,
+) -> impl IntoElement {
+    gpui::div()
+        .id(SharedString::from(id))
+        .px_3()
+        .py_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .bg(theme::button_bg(open))
+        .text_color(theme::button_text(open))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(label)
+        .child(if open { "▴" } else { "▾" })
+        .on_click({
+            let workspace = workspace.clone();
+            move |_event, _window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    apply(ws);
+                    ws.push_music_config();
+                    cx.notify();
+                });
+            }
+        })
+}
+
 /// Numeric value with up/down buttons. The value box and the button
 /// column have the same total height so the row stays compact.
 pub fn numeric_stepper(
@@ -55,6 +105,7 @@ pub fn numeric_stepper(
     label: &str,
     value: String,
     workspace: Entity<Workspace>,
+    label_width: f32,
     dec: impl Fn(&mut Workspace) + 'static,
     inc: impl Fn(&mut Workspace) + 'static,
 ) -> impl IntoElement {
@@ -94,7 +145,7 @@ pub fn numeric_stepper(
         .gap_2()
         .child(
             gpui::div()
-                .w(px(theme::LABEL_WIDTH))
+                .w(px(label_width))
                 .text_sm()
                 .text_color(theme::COLOR_TEXT_MUTED)
                 .child(label.to_string()),
