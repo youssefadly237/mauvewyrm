@@ -102,6 +102,9 @@ struct Workspace {
     rgb_device_body: Option<Vec<u8>>,
     led_block: Option<Vec<u8>>,
     led_write_gen: u64,
+    device_name: Option<String>,
+    led_pending: bool,
+    led_last_edit: Option<std::time::Instant>,
     fx_rgb_table: Option<Vec<u8>>,
     window_handle: Option<gpui::AnyWindowHandle>,
     window_visible: bool,
@@ -140,6 +143,9 @@ impl Workspace {
             rgb_device_body: None,
             led_block: None,
             led_write_gen: 0,
+            device_name: None,
+            led_pending: false,
+            led_last_edit: None,
             fx_rgb_table: None,
             window_handle: None,
             window_visible: true,
@@ -254,6 +260,19 @@ impl Workspace {
         Some(21 * (position + 1))
     }
 
+    /// Edit one byte of the working LED block and schedule a
+    /// debounced write (flushed by the background poll loop).
+    fn edit_led_byte(&mut self, offset: usize, edit: impl Fn(u8) -> u8) {
+        if let Some(block) = &mut self.led_block
+            && block.len() > offset
+        {
+            let value = edit(block[offset]);
+            block[offset] = value;
+        }
+        self.led_pending = true;
+        self.led_last_edit = Some(std::time::Instant::now());
+    }
+
     /// Set the RGB editor color, updating the working copy of the
     /// device body immediately and marking the slot unsaved.
     fn set_rgb_edit(&mut self, color: [u8; 3]) {
@@ -315,6 +334,20 @@ impl Render for RootView {
         let active_device = ws.active_device;
         let active_tab = ws.active_tab;
         let status = ws.status.clone();
+        let diagnostic_text = match &ws.led_block {
+            Some(block) => hex_dump(block),
+            None => status.clone(),
+        };
+        let diagnostic_lines: Vec<String> = diagnostic_text
+            .lines()
+            .map(|line| {
+                if line.is_empty() {
+                    " ".to_string()
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect();
         let music_state = MusicPanelState {
             mode: ws.music_mode,
             gain_index: ws.music_gain_index,
@@ -381,6 +414,7 @@ impl Render for RootView {
                 gpui::div()
                     .flex()
                     .flex_1()
+                    .min_h(px(0.))
                     .child(if sidebar_open {
                         self.sidebar.clone().into_any_element()
                     } else {
@@ -391,11 +425,13 @@ impl Render for RootView {
                             .flex_1()
                             .flex()
                             .flex_col()
+                            .min_h(px(0.))
                             .child(self.tabbar.clone())
                             .child(
                                 gpui::div()
                                     .id(SharedString::from("main-scroll"))
                                     .flex_1()
+                                    .min_h(px(0.))
                                     .p_4()
                                     .overflow_y_scroll()
                                     .child(match active_tab {
@@ -444,57 +480,33 @@ impl Render for RootView {
                                         DeviceTab::Settings => gpui::div()
                                             .flex()
                                             .flex_col()
-                                            .gap_2()
-                                            .child("Device settings (coming soon).")
-                                            .child(capture_flash_row(self.workspace.clone()))
+                                            .gap_3()
                                             .child(
                                                 gpui::div()
-                                                    .id(SharedString::from("probe-device"))
-                                                    .px_3()
-                                                    .py_1()
-                                                    .rounded_sm()
-                                                    .bg(theme::COLOR_BG_RAISED)
-                                                    .cursor_pointer()
-                                                    .child("Probe device")
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.workspace.update(cx, |ws, cx| {
-                                                                ws.status =
-                                                                    "Probing...".to_string();
-                                                                cx.notify();
-                                                            });
-                                                            let workspace = this.workspace.clone();
-                                                            window
-                                                                .spawn(cx, async move |cx| {
-                                                                    let msg =
-                                                                match k::k681::transport::read_led()
-                                                                {
-                                                                    Ok(data) => format!(
-                                                                        "LED ({} bytes): {}",
-                                                                        data.len(),
-                                                                        hex_preview(&data, 24)
-                                                                    ),
-                                                                    Err(err) => {
-                                                                        format!("Error: {err}")
-                                                                    }
-                                                                };
-                                                                    workspace.update(
-                                                                        cx,
-                                                                        |ws, cx| {
-                                                                            ws.status = msg;
-                                                                            cx.notify();
-                                                                        },
-                                                                    );
-                                                                })
-                                                                .detach();
-                                                        },
-                                                    )),
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .child(gpui::div().text_xl().child("Settings"))
+                                                    .child(
+                                                        gpui::div()
+                                                            .text_sm()
+                                                            .text_color(theme::COLOR_TEXT_MUTED)
+                                                            .child("Device status and hardware settings."),
+                                                    ),
                                             )
+                                            .child(settings_panel(
+                                                self.workspace.clone(),
+                                                SettingsPanelState {
+                                                    block: ws.led_block.clone(),
+                                                    device_name: ws.device_name.clone(),
+                                                },
+                                            ))
+                                            .child(capture_flash_row(self.workspace.clone()))
                                             .child(
                                                 gpui::div()
                                                     .text_sm()
                                                     .text_color(theme::COLOR_TEXT_MUTED)
-                                                    .child("Diagnostic output"),
+                                                    .child("Raw LED block"),
                                             )
                                             .child(
                                                 gpui::div()
@@ -512,8 +524,20 @@ impl Render for RootView {
                                                             .py_1()
                                                             .font_family("monospace")
                                                             .text_color(theme::COLOR_TEXT_DIM)
-                                                            .overflow_hidden()
-                                                            .child(status.clone()),
+                                                            .child(
+                                                            gpui::div()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .text_xs()
+                                                                .children(
+                                                                    diagnostic_lines
+                                                                        .into_iter()
+                                                                        .map(|line| {
+                                                                            gpui::div()
+                                                                                .child(line)
+                                                                        }),
+                                                                ),
+                                                        ),
                                                     )
                                                     .child(
                                                         gpui::div()
@@ -526,7 +550,7 @@ impl Render for RootView {
                                                             .text_xs()
                                                             .child("Copy")
                                                             .on_click({
-                                                                let value = status.clone();
+                                                                let value = diagnostic_text.clone();
                                                                 move |_e, _w, cx| {
                                                                     cx.write_to_clipboard(
                                                                     gpui::ClipboardItem::new_string(
@@ -616,11 +640,13 @@ impl Render for Sidebar {
                     .child(device_row(
                         DeviceKind::K681,
                         active_device,
+                        ws.device_name.is_some(),
                         self.workspace.clone(),
                     ))
                     .child(device_row(
                         DeviceKind::M725,
                         active_device,
+                        false,
                         self.workspace.clone(),
                     )),
             )
@@ -729,7 +755,9 @@ impl Render for TabBar {
                             ws.active_tab = *tab;
                             cx.notify();
                         });
-                        if *tab == DeviceTab::Effects && workspace.read(cx).led_block.is_none() {
+                        if (*tab == DeviceTab::Effects || *tab == DeviceTab::Settings)
+                            && workspace.read(cx).led_block.is_none()
+                        {
                             let workspace_bg = workspace.clone();
                             window
                                 .spawn(cx, async move |cx| {
@@ -936,9 +964,22 @@ fn keyboard_grid(
     container
 }
 
+fn device_dot(connected: bool, size: f32) -> impl IntoElement {
+    gpui::div()
+        .w(px(size))
+        .h(px(size))
+        .rounded_full()
+        .bg(if connected {
+            theme::COLOR_LEVEL_LOW
+        } else {
+            theme::COLOR_BORDER_RAISED
+        })
+}
+
 fn device_row(
     device: DeviceKind,
     active: DeviceKind,
+    detected: bool,
     workspace: Entity<Workspace>,
 ) -> impl IntoElement {
     let label = match device {
@@ -960,7 +1001,15 @@ fn device_row(
         } else {
             theme::COLOR_BG_RAISED_ALT
         })
-        .child(label)
+        .child(
+            gpui::div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(label)
+                .child(gpui::div().flex_1())
+                .child(device_dot(detected, 8.0)),
+        )
         .on_click({
             let workspace = workspace.clone();
             move |_event, _window, cx| {
@@ -973,16 +1022,26 @@ fn device_row(
         })
 }
 
-fn hex_preview(data: &[u8], count: usize) -> String {
-    data.iter()
-        .take(count)
-        .map(|b| format!("{b:02x}"))
+fn hex_dump(data: &[u8]) -> String {
+    data.chunks(16)
+        .enumerate()
+        .map(|(i, chunk)| {
+            format!(
+                "{:04x}: {}",
+                i * 16,
+                chunk
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        })
         .collect::<Vec<_>>()
-        .join(" ")
+        .join("\n")
 }
 
 fn capture_flash_row(workspace: Entity<Workspace>) -> impl IntoElement {
-    gpui::div()
+    let row = gpui::div()
         .flex()
         .gap_2()
         .child(
@@ -1011,7 +1070,7 @@ fn capture_flash_row(workspace: Entity<Workspace>) -> impl IntoElement {
                             let msg = match result {
                                 (Ok(led), Ok(matrix), Ok(rgb)) => {
                                     let mut ok_msg = format!(
-                                        "Captured LED {}B, matrix {}B, light bar {}B",
+                                        "Captured LED {}B, matrix {}B, RGB table {}B",
                                         led.len(),
                                         matrix.len(),
                                         rgb.len()
@@ -1019,7 +1078,13 @@ fn capture_flash_row(workspace: Entity<Workspace>) -> impl IntoElement {
                                     workspace_bg.update(cx, |ws, cx| {
                                         if let Some(idx) = ws.selected_profile {
                                             if idx < ws.profiles.len() {
-                                                ws.profiles[idx].led = led;
+                                                ws.profiles[idx].led = led.clone();
+                                                ws.led_block = Some(led.clone());
+                                                ws.custom_active =
+                                                    k::k681::protocol::led_effect_id(&led)
+                                                        == Some(
+                                                            k::k681::protocol::LED_EFFECT_SELF_DEFINE,
+                                                        );
                                                 ws.profiles[idx].matrix = matrix;
                                                 ws.profiles[idx].rgb = rgb;
                                                 ws.save_profiles();
@@ -1078,7 +1143,7 @@ fn capture_flash_row(workspace: Entity<Workspace>) -> impl IntoElement {
                                         && (rgb.is_empty() || rgb.len() == 512);
                                     if !sizes_ok {
                                         format!(
-                                            "Profile sizes are LED {}B, matrix {}B, light bar {}B; expected 128/2048/512",
+                                            "Profile sizes are LED {}B, matrix {}B, RGB table {}B; expected 128/2048/512",
                                             led.len(),
                                             matrix.len(),
                                             rgb.len()
@@ -1098,7 +1163,7 @@ fn capture_flash_row(workspace: Entity<Workspace>) -> impl IntoElement {
                                             }
                                             (Err(e), _, _) => format!("Matrix error: {e}"),
                                             (_, Err(e), _) => format!("LED error: {e}"),
-                                            (_, _, Err(e)) => format!("Light-bar error: {e}"),
+                                            (_, _, Err(e)) => format!("RGB error: {e}"),
                                         }
                                     }
                                 }
@@ -1111,8 +1176,19 @@ fn capture_flash_row(workspace: Entity<Workspace>) -> impl IntoElement {
                         })
                         .detach();
                     }
-                }),
-        )
+                }));
+    ui::group(
+        "Profiles",
+        gpui::div().flex().flex_col().gap_2().child(row).child(
+            gpui::div()
+                .text_sm()
+                .text_color(theme::COLOR_TEXT_MUTED)
+                .child(
+                    "Capture saves the current device state into the selected profile. \
+                         Flash writes the selected profile to the device.",
+                ),
+        ),
+    )
 }
 
 fn factory_reset_button(workspace: Entity<Workspace>) -> impl IntoElement {
@@ -2563,6 +2639,207 @@ fn effects_panel(workspace: Entity<Workspace>, state: EffectsPanelState) -> impl
         .child(ui::group("Lighting effect", content))
 }
 
+struct SettingsPanelState {
+    block: Option<Vec<u8>>,
+    device_name: Option<String>,
+}
+
+fn settings_panel(workspace: Entity<Workspace>, state: SettingsPanelState) -> impl IntoElement {
+    use k::k681::protocol::{
+        LED_EFFECT_SELF_DEFINE, LED_SENSITIVITY_OFFSET, LED_SLEEP_OFFSET, LED_TOGGLE_OFFSET,
+        led_effect_id,
+    };
+
+    let byte = |offset: usize| {
+        state
+            .block
+            .as_deref()
+            .and_then(|b| b.get(offset).copied())
+            .unwrap_or(0)
+    };
+    let sensitivity = byte(LED_SENSITIVITY_OFFSET);
+    let sleep_code = byte(LED_SLEEP_OFFSET);
+    let autodetect = state.block.is_some() && byte(LED_TOGGLE_OFFSET) == 0;
+    let tap_enabled = state.block.is_some() && sensitivity != 0;
+    let loaded = state.block.is_some();
+    let dimmed = if loaded { 1.0 } else { 0.45 };
+
+    let read_button = gpui::div()
+        .id(SharedString::from("set-read"))
+        .px_3()
+        .py_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .bg(theme::button_bg(false))
+        .text_color(theme::button_text(false))
+        .child("Read settings")
+        .on_click({
+            let workspace = workspace.clone();
+            move |_event, window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.status = "Reading settings...".to_string();
+                    cx.notify();
+                });
+                let workspace_bg = workspace.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        let msg = match k::k681::transport::read_led() {
+                            Ok(block) => {
+                                workspace_bg.update(cx, |ws, cx| {
+                                    ws.custom_active =
+                                        led_effect_id(&block) == Some(LED_EFFECT_SELF_DEFINE);
+                                    ws.led_block = Some(block);
+                                    ws.status = "Read settings".to_string();
+                                    cx.notify();
+                                });
+                                return;
+                            }
+                            Err(e) => format!("Error: {e}"),
+                        };
+                        workspace_bg.update(cx, |ws, cx| {
+                            ws.status = msg;
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+            }
+        });
+
+    let device_content = gpui::div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            gpui::div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    state
+                        .device_name
+                        .clone()
+                        .unwrap_or_else(|| "Not detected".to_string()),
+                )
+                .child(gpui::div().flex_1())
+                .child(device_dot(state.device_name.is_some(), 10.0)),
+        )
+        .child(read_button)
+        .child(
+            gpui::div()
+                .text_sm()
+                .text_color(theme::COLOR_TEXT_MUTED)
+                .child("Writes are verified against the K681 LED block signature before sending."),
+        );
+
+    let sensitivity_value = if sensitivity == 0 {
+        "Off".to_string()
+    } else {
+        format!("{sensitivity}")
+    };
+    let sleep_value = if sleep_code == 0 {
+        "Off".to_string()
+    } else {
+        format!("{}s", sleep_code as u16 * 30)
+    };
+    let hardware_content = gpui::div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .opacity(dimmed)
+        .child(
+            gpui::div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(ui::numeric_stepper(ui::NumericStepperParams {
+                    id: "set-sensitivity",
+                    label: "Tap sensitivity",
+                    value: sensitivity_value,
+                    workspace: workspace.clone(),
+                    label_width: theme::LABEL_WIDTH,
+                    input: Some((
+                        sensitivity,
+                        127,
+                        std::rc::Rc::new(|ws: &mut Workspace, v: u8| {
+                            ws.edit_led_byte(LED_SENSITIVITY_OFFSET, |_| {
+                                if v == 0 { 0 } else { v.max(10) }
+                            });
+                        }) as ui::NumericApply,
+                    )),
+                    dec: std::rc::Rc::new(|ws: &mut Workspace| {
+                        ws.edit_led_byte(
+                            LED_SENSITIVITY_OFFSET,
+                            |v| {
+                                if v <= 10 { 0 } else { v - 1 }
+                            },
+                        );
+                    }) as ui::StepApply,
+                    inc: std::rc::Rc::new(|ws: &mut Workspace| {
+                        ws.edit_led_byte(LED_SENSITIVITY_OFFSET, |v| {
+                            if v == 0 { 10 } else { (v + 1).min(127) }
+                        });
+                    }) as ui::StepApply,
+                }))
+                .child(ui::button(
+                    "set-tap".to_string(),
+                    "Tap mode".to_string(),
+                    tap_enabled,
+                    workspace.clone(),
+                    |ws| {
+                        ws.edit_led_byte(LED_SENSITIVITY_OFFSET, |v| if v == 0 { 64 } else { 0 });
+                    },
+                )),
+        )
+        .child(
+            gpui::div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(ui::numeric_stepper(ui::NumericStepperParams {
+                    id: "set-sleep",
+                    label: "Sleep after",
+                    value: sleep_value,
+                    workspace: workspace.clone(),
+                    label_width: theme::LABEL_WIDTH,
+                    input: Some((
+                        sleep_code,
+                        40,
+                        std::rc::Rc::new(|ws: &mut Workspace, v: u8| {
+                            ws.edit_led_byte(LED_SLEEP_OFFSET, |_| v.min(40));
+                        }) as ui::NumericApply,
+                    )),
+                    dec: std::rc::Rc::new(|ws: &mut Workspace| {
+                        ws.edit_led_byte(LED_SLEEP_OFFSET, |v| v.saturating_sub(1));
+                    }) as ui::StepApply,
+                    inc: std::rc::Rc::new(|ws: &mut Workspace| {
+                        ws.edit_led_byte(LED_SLEEP_OFFSET, |v| (v + 1).min(40));
+                    }) as ui::StepApply,
+                }))
+                .child(ui::button(
+                    "set-autodetect".to_string(),
+                    "Sleep autodetect".to_string(),
+                    autodetect,
+                    workspace.clone(),
+                    |ws| {
+                        ws.edit_led_byte(LED_TOGGLE_OFFSET, |v| if v == 0 { 1 } else { 0 });
+                    },
+                )),
+        )
+        .child(
+            gpui::div()
+                .text_sm()
+                .text_color(theme::COLOR_TEXT_MUTED)
+                .child("Settings are stored on the device; changes write after a short pause."),
+        );
+
+    gpui::div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(ui::group("Device", device_content))
+        .child(ui::group("Hardware settings", hardware_content))
+}
+
 fn main() {
     // On Linux the tray needs a running GTK event loop for its
     // AppIndicator D-Bus registration to complete; gpui's loop never
@@ -2597,10 +2874,41 @@ fn main() {
             let cx = cx.clone();
             async move {
                 let mut cx = cx.clone();
+                let mut tick: u64 = 0;
                 loop {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(62))
                         .await;
+                    tick += 1;
+                    if tick.is_multiple_of(32) {
+                        let detected = k::k681::transport::detect_k681();
+                        workspace_bg.update(&mut cx, |ws, cx| {
+                            if ws.device_name != detected {
+                                ws.device_name = detected;
+                                cx.notify();
+                            }
+                        });
+                    }
+                    let pending_block = workspace_bg.update(&mut cx, |ws, _cx| {
+                        if ws.led_pending
+                            && ws.led_last_edit.is_some_and(|t| {
+                                t.elapsed() >= std::time::Duration::from_millis(350)
+                            })
+                        {
+                            ws.led_pending = false;
+                            ws.led_block.clone()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(block) = pending_block
+                        && let Err(e) = k::k681::transport::write_led(&block)
+                    {
+                        workspace_bg.update(&mut cx, |ws, cx| {
+                            ws.status = format!("Error: {e}");
+                            cx.notify();
+                        });
+                    }
                     while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
                         match event.id.as_ref() {
                             "open" => {
@@ -2758,12 +3066,13 @@ fn open_main_window(cx: &mut gpui::App, workspace: Entity<Workspace>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeviceKind, DeviceTab, Profile, hex_preview};
+    use super::{DeviceKind, DeviceTab, Profile, hex_dump};
 
     #[test]
-    fn hex_preview_formats_bytes() {
-        assert_eq!(hex_preview(&[0x5a, 0xa5, 0x10], 8), "5a a5 10");
-        assert_eq!(hex_preview(&[1, 2, 3, 4], 2), "01 02");
+    fn hex_dump_formats_offset_lines() {
+        assert_eq!(hex_dump(&[0x5a, 0xa5, 0x10]), "0000: 5a a5 10");
+        let block = vec![0u8; 128];
+        assert_eq!(hex_dump(&block).lines().count(), 8);
     }
 
     #[test]

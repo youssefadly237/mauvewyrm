@@ -9,9 +9,9 @@
 use super::protocol::{
     COLOR_GROUP_BODY_LEN, CONFIG_INTERFACE_NUMBER, Command, DEFAULT_COLOR_GROUP, HDR_COMMAND,
     HDR_LENGTH_HI, HDR_LENGTH_LO, HDR_PAGE_COUNT, HDR_PAGE_INDEX, HDR_PARAM, HDR_REPORT_ID,
-    HDR_RESERVED, HEADER_LEN, LED_BLOCK_LEN, MATRIX_LAYER_COUNT, MATRIX_LEN, MUSIC_FRAME_LEN,
-    PACKET_LEN, PAGE_COUNT_ONE, PAGE_INDEX_FIRST, PARAM_NONE, PRODUCT_ID, REPORT_ID, RGB_TABLE_LEN,
-    VENDOR_ID,
+    HDR_RESERVED, HEADER_LEN, LED_BLOCK_LEN, LED_MARKER, LED_MARKER_OFFSET, MATRIX_LAYER_COUNT,
+    MATRIX_LEN, MUSIC_FRAME_LEN, PACKET_LEN, PAGE_COUNT_ONE, PAGE_INDEX_FIRST, PARAM_NONE,
+    PRODUCT_ID, REPORT_ID, RGB_TABLE_LEN, VENDOR_ID,
 };
 use hidapi::HidApi;
 use std::thread;
@@ -54,8 +54,42 @@ fn open() -> Result<hidapi::HidDevice> {
                 && d.interface_number() == CONFIG_INTERFACE_NUMBER
         })
         .ok_or(TransportError::NoDevice)?;
-    info.open_device(&api)
-        .map_err(|e| TransportError::Hid(e.to_string()))
+    let dev = info
+        .open_device(&api)
+        .map_err(|e| TransportError::Hid(e.to_string()))?;
+    // The VID/PID is a generic OEM pairing shared by many keyboards.
+    // Verify the K681 LED-block signature before any traffic so writes
+    // aimed at a look-alike device are refused instead of corrupting it.
+    let report = exchange_on(
+        &dev,
+        Command::Led,
+        PARAM_NONE,
+        PAGE_COUNT_ONE,
+        PAGE_INDEX_FIRST,
+        LED_BLOCK_LEN as u16,
+    )?;
+    if !led_block_valid(body(&report, LED_BLOCK_LEN)?) {
+        return Err(TransportError::NoDevice);
+    }
+    Ok(dev)
+}
+
+/// Cheap presence check (descriptor enumeration only, no HID exchange):
+/// returns the product string when a matching device is attached.
+pub fn detect_k681() -> Option<String> {
+    let api = HidApi::new().ok()?;
+    let info = api.device_list().find(|d| {
+        d.vendor_id() == VENDOR_ID
+            && d.product_id() == PRODUCT_ID
+            && d.interface_number() == CONFIG_INTERFACE_NUMBER
+    })?;
+    Some(info.product_string().unwrap_or("K681").to_string())
+}
+
+/// LED block signature check (trailing `5A A5` marker).
+fn led_block_valid(body: &[u8]) -> bool {
+    body.len() >= LED_MARKER_OFFSET + LED_MARKER.len()
+        && body[LED_MARKER_OFFSET..LED_MARKER_OFFSET + LED_MARKER.len()] == LED_MARKER
 }
 
 /// Issue a read command and return the full 520-byte response.
@@ -64,6 +98,17 @@ fn open() -> Result<hidapi::HidDevice> {
 /// byte is *not* the report id, even when both happen to be `0x06`.
 pub fn exchange(cmd: Command, param: u8, pages: u8, page: u8, plen: u16) -> Result<Vec<u8>> {
     let dev = open()?;
+    exchange_on(&dev, cmd, param, pages, page, plen)
+}
+
+fn exchange_on(
+    dev: &hidapi::HidDevice,
+    cmd: Command,
+    param: u8,
+    pages: u8,
+    page: u8,
+    plen: u16,
+) -> Result<Vec<u8>> {
     let mut request = vec![0u8; PACKET_LEN];
     request[HDR_REPORT_ID] = REPORT_ID;
     request[HDR_COMMAND] = cmd.read_byte();
@@ -388,12 +433,12 @@ pub fn reset_to_factory() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::super::protocol::{
-        LED_EFFECT_ID_OFFSET, LED_EFFECT_SELF_DEFINE, LED_MARKER, LED_MARKER_OFFSET,
+        LED_BLOCK_LEN, LED_EFFECT_ID_OFFSET, LED_EFFECT_SELF_DEFINE, LED_MARKER, LED_MARKER_OFFSET,
         MUSIC_FRAME_LEN, SELF_DEFINE_LED,
     };
     use super::{
-        COLOR_GROUP_BODY_LEN, MATRIX_LEN, TransportError, write_all_matrix, write_color_groups,
-        write_music_frame,
+        COLOR_GROUP_BODY_LEN, MATRIX_LEN, TransportError, led_block_valid, write_all_matrix,
+        write_color_groups, write_music_frame,
     };
 
     #[test]
@@ -410,6 +455,16 @@ mod tests {
             write_all_matrix(&[0u8; 1000]),
             Err(TransportError::InvalidReport)
         ));
+    }
+
+    #[test]
+    fn led_block_validity_checks_marker() {
+        let mut block = vec![0u8; LED_BLOCK_LEN];
+        assert!(!led_block_valid(&block));
+        block[LED_MARKER_OFFSET] = LED_MARKER[0];
+        block[LED_MARKER_OFFSET + 1] = LED_MARKER[1];
+        assert!(led_block_valid(&block));
+        assert!(!led_block_valid(&block[..LED_MARKER_OFFSET]));
     }
 
     #[test]

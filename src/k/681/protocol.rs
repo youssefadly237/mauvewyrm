@@ -174,8 +174,17 @@ pub const LED_EFFECT_ID_OFFSET: usize = 0x0a;
 /// `StartGp` + per-effect offset (`body[0x0B]`).
 pub const LED_START_GP_OFFSET: usize = 0x0b;
 
-/// Sensitivity / tap value (`body[0x16]`).
+/// Debounce setting (`body[0x03]`).
+pub const LED_DEBOUNCE_OFFSET: usize = 0x03;
+
+/// Sensitivity / tap value (`body[0x16]`): 0 = tap off, else 10..=127.
 pub const LED_SENSITIVITY_OFFSET: usize = 0x16;
+
+/// Sleep/autodetect toggle (`body[0x17]`, inverted).
+pub const LED_TOGGLE_OFFSET: usize = 0x17;
+
+/// Sleep time code (`body[0x18]`): seconds / 30, 0 = sleep off.
+pub const LED_SLEEP_OFFSET: usize = 0x18;
 
 /// First two-byte effect-parameter entry (`body[0x3A..0x7D]`).
 pub const LED_EFFECT_PARAM_OFFSET: usize = 0x3a;
