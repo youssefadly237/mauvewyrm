@@ -33,6 +33,126 @@ pub fn section_label(text: &str) -> impl IntoElement {
         .child(text.to_string())
 }
 
+/// Embedded icon font family (subset Nerd Font registered in `main`).
+pub const ICON_FONT: &str = "Mauvewyrm Icons";
+
+/// Icon glyphs in the embedded subset font.
+pub const ICON_KEYBOARD: char = '\u{f11c}';
+/// Mouse category.
+pub const ICON_MOUSE: char = '\u{f037d}';
+/// Mouse-pointer click.
+pub const ICON_CLICK: char = '\u{f0cfd}';
+/// Media category (compact disc).
+pub const ICON_DISC: char = '\u{ede9}';
+/// Command category (terminal).
+pub const ICON_TERMINAL: char = '\u{ea85}';
+/// Ordered list (macro category).
+pub const ICON_LIST: char = '\u{eb16}';
+/// Layers (FN layer selector).
+pub const ICON_LAYERS: char = '\u{ebd2}';
+/// Timer (tap layer).
+pub const ICON_TIMER: char = '\u{f051b}';
+/// Settings gear.
+pub const ICON_GEAR: char = '\u{eaf8}';
+/// Save (floppy).
+pub const ICON_SAVE: char = '\u{eb4b}';
+/// Trash (delete).
+pub const ICON_TRASH: char = '\u{ea81}';
+/// Copy (duplicate).
+pub const ICON_COPY: char = '\u{ebcc}';
+/// Check (apply/confirm).
+pub const ICON_CHECK: char = '\u{eab2}';
+/// Close (cancel).
+pub const ICON_CLOSE: char = '\u{ea76}';
+/// Add (plus).
+pub const ICON_ADD: char = '\u{ea60}';
+/// Refresh (reset).
+pub const ICON_REFRESH: char = '\u{eb37}';
+/// Ban (disable).
+pub const ICON_BAN: char = '\u{f05e}';
+/// Lock.
+pub const ICON_LOCK: char = '\u{f023}';
+/// Play.
+pub const ICON_PLAY: char = '\u{eb2c}';
+/// Pause.
+pub const ICON_PAUSE: char = '\u{ead1}';
+/// Next track.
+pub const ICON_NEXT: char = '\u{f04ad}';
+/// Previous track.
+pub const ICON_PREV: char = '\u{f04ae}';
+/// Stop.
+pub const ICON_STOP: char = '\u{eba5}';
+/// Volume up.
+pub const ICON_VOLUME_UP: char = '\u{f028}';
+/// Volume down.
+pub const ICON_VOLUME_DOWN: char = '\u{f027}';
+/// Mute.
+pub const ICON_MUTE: char = '\u{eb24}';
+/// Brightness.
+pub const ICON_BRIGHTNESS: char = '\u{f00de}';
+/// Email.
+pub const ICON_EMAIL: char = '\u{f01ee}';
+/// Home page.
+pub const ICON_HOME: char = '\u{e617}';
+/// Calculator.
+pub const ICON_CALCULATOR: char = '\u{f1ec}';
+/// Favorites.
+pub const ICON_STAR: char = '\u{f005}';
+/// Search.
+pub const ICON_SEARCH: char = '\u{ea6d}';
+/// History.
+pub const ICON_HISTORY: char = '\u{ea82}';
+/// Bookmark.
+pub const ICON_BOOKMARK: char = '\u{eaa5}';
+/// Pulse (task manager).
+pub const ICON_PULSE: char = '\u{eb31}';
+/// Dashboard.
+pub const ICON_DASHBOARD: char = '\u{eacd}';
+/// Desktop.
+pub const ICON_DESKTOP: char = '\u{f108}';
+/// Zoom in.
+pub const ICON_ZOOM_IN: char = '\u{eb81}';
+/// Zoom out.
+pub const ICON_ZOOM_OUT: char = '\u{eb82}';
+/// Undo.
+pub const ICON_UNDO: char = '\u{f0e2}';
+/// Mouse variant (scroll).
+pub const ICON_MOUSE_VARIANT: char = '\u{f037f}';
+/// Palette (RGB tab).
+pub const ICON_PALETTE: char = '\u{f03d8}';
+/// Mouse move up (scroll up).
+pub const ICON_MOUSE_MOVE_UP: char = '\u{f1551}';
+/// Mouse move down (scroll down).
+pub const ICON_MOUSE_MOVE_DOWN: char = '\u{f1550}';
+/// Chrome close (close window).
+pub const ICON_CHROME_CLOSE: char = '\u{eab8}';
+/// Brightness low.
+pub const ICON_BRIGHTNESS_LOW: char = '\u{f00db}';
+/// Lock (codicons).
+pub const ICON_LOCK_COD: char = '\u{ea75}';
+/// Arrow left (back).
+pub const ICON_ARROW_LEFT: char = '\u{f060}';
+/// Arrow right (forward).
+pub const ICON_ARROW_RIGHT: char = '\u{f061}';
+
+/// Icon glyph rendered in the embedded subset font at the given size.
+pub fn icon(glyph: char, size: f32, color: gpui::Rgba) -> impl IntoElement {
+    gpui::div()
+        .w(px(size))
+        .h(px(size))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            gpui::div()
+                .font_family(ICON_FONT)
+                .text_size(px(size))
+                .text_color(color)
+                .pt(px(size * 0.15))
+                .child(glyph.to_string()),
+        )
+}
+
 pub fn device_dot(connected: bool, size: f32) -> impl IntoElement {
     gpui::div()
         .w(px(size))

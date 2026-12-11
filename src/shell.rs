@@ -456,6 +456,15 @@ impl Render for TabBar {
                 let active = active_tab == *tab;
                 let workspace = self.workspace.clone();
                 let label = tab.label();
+                let glyph = match *tab {
+                    DeviceTab::Preview => ui::ICON_KEYBOARD,
+                    DeviceTab::Mapping => ui::ICON_LAYERS,
+                    DeviceTab::Macros => ui::ICON_LIST,
+                    DeviceTab::Rgb => ui::ICON_PALETTE,
+                    DeviceTab::Effects => ui::ICON_DISC,
+                    DeviceTab::Music => ui::ICON_PLAY,
+                    DeviceTab::Settings => ui::ICON_GEAR,
+                };
                 gpui::div()
                     .id(SharedString::from(format!("tab-{label}")))
                     .px_3()
@@ -467,6 +476,18 @@ impl Render for TabBar {
                     } else {
                         theme::COLOR_BG_RAISED
                     })
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(ui::icon(
+                        glyph,
+                        13.0,
+                        if active {
+                            theme::COLOR_TEXT_ACTIVE
+                        } else {
+                            theme::COLOR_TEXT_MUTED
+                        },
+                    ))
                     .child(label)
                     .on_click(move |_event, window, cx| {
                         workspace.update(cx, |ws, cx| {

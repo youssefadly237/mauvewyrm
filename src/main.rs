@@ -33,6 +33,11 @@ fn main() {
 
     let app = gpui_platform::application().with_quit_mode(gpui::QuitMode::Explicit);
     app.run(|cx: &mut gpui::App| {
+        cx.text_system()
+            .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+                "../assets/fonts/mauvewyrm-icons.ttf"
+            ))])
+            .expect("failed to register bundled icon font");
         let workspace = cx.new(|_| Workspace::new());
 
         // App-level background loop: drains tray events and polls the

@@ -1,5 +1,6 @@
 //! K681 (keyboard) support module.
 
+pub mod keymap;
 pub mod layout;
 pub mod music;
 pub mod planar;
