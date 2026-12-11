@@ -2,6 +2,7 @@
 
 pub mod keymap;
 pub mod layout;
+pub mod macros;
 pub mod music;
 pub mod planar;
 pub mod protocol;

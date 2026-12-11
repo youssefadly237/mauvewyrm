@@ -57,12 +57,12 @@ pub const MOUSE_ACTIONS: &[MouseAction] = &[
     MouseAction {
         code: 0x16,
         entry: [0x01, 0x01, 0x02, 0x00],
-        name: "Double-click left",
+        name: "Triple-click left",
     },
     MouseAction {
         code: 0x17,
         entry: [0x01, 0x01, 0x03, 0x32],
-        name: "Triple-click left",
+        name: "Left click (hold-repeat)",
     },
     MouseAction {
         code: 0x19,
@@ -412,6 +412,9 @@ pub const MODIFIERS: [(&str, u8); 8] = [
     ("RWin", 0x80),
 ];
 
+/// VK codes that encode as modifier-only entries, not plain keys.
+pub const MODIFIER_VKS: [u8; 8] = [0xA2, 0xA0, 0xA4, 0x5B, 0xA3, 0xA1, 0xA5, 0x5C];
+
 /// Numpad VK choices with display labels (no physical keys on the board).
 pub const NUMPAD_CHOICES: &[(&str, u8)] = &[
     ("Num0", 0x60),
@@ -433,7 +436,7 @@ pub const NUMPAD_CHOICES: &[(&str, u8)] = &[
     ("NumEnter", 0xFD),
 ];
 
-fn vk_name(vk: u8) -> String {
+pub(crate) fn vk_name(vk: u8) -> String {
     if let Some(key) = KEYS.iter().find(|k| k.vk == vk) {
         return key.label.to_string();
     }
@@ -471,11 +474,36 @@ pub fn entry_label(entry: &KeyEntry) -> String {
                 parts.join(" + ")
             }
         }
-        KeyAction::Mouse(_) => MOUSE_ACTIONS
-            .iter()
-            .find(|a| &a.entry == entry)
-            .map(|a| a.name.to_string())
-            .unwrap_or_else(|| "Mouse action".to_string()),
+        KeyAction::Mouse(_) => {
+            // Scroll/tilt entries repeat byte2+1 steps when byte3 == 0;
+            // byte3 != 0 gates to a single step per activation.
+            let steps = if entry[3] != 0 {
+                1
+            } else {
+                entry[2] as u16 + 1
+            };
+            if entry[0] == 0x01 && (entry[1] == 0x08 || entry[1] == 0x09) {
+                let name = if entry[1] == 0x08 {
+                    "Scroll up"
+                } else {
+                    "Scroll down"
+                };
+                format!("{name} ×{steps}")
+            } else if entry[0] == 0x01 && (entry[1] == 0x06 || entry[1] == 0x07) {
+                let name = if entry[1] == 0x06 {
+                    "Tilt right"
+                } else {
+                    "Tilt left"
+                };
+                format!("{name} ×{steps}")
+            } else {
+                MOUSE_ACTIONS
+                    .iter()
+                    .find(|a| &a.entry == entry)
+                    .map(|a| a.name.to_string())
+                    .unwrap_or_else(|| "Mouse action".to_string())
+            }
+        }
         KeyAction::Media(usage) => MEDIA_ACTIONS
             .iter()
             .find(|a| &a.entry == entry)
@@ -495,6 +523,74 @@ pub fn entry_label(entry: &KeyEntry) -> String {
             entry[0], entry[1], entry[2], entry[3]
         ),
     }
+}
+
+type KeyGroups = Vec<(&'static str, Vec<(&'static str, u8)>)>;
+
+pub fn key_groups() -> &'static KeyGroups {
+    static GROUPS: std::sync::OnceLock<KeyGroups> = std::sync::OnceLock::new();
+    GROUPS.get_or_init(build_key_groups)
+}
+
+fn build_key_groups() -> KeyGroups {
+    let mut letters = Vec::new();
+    let mut numbers = Vec::new();
+    let mut function = Vec::new();
+    let mut navigation = Vec::new();
+    let mut symbols = Vec::new();
+    for key in KEYS {
+        if key.vk == 0 || key.vk == 0xFA || MODIFIER_VKS.contains(&key.vk) {
+            continue;
+        }
+        let label = key.label;
+        let is_fkey = label.len() > 1
+            && label.starts_with('F')
+            && label[1..].chars().all(|c| c.is_ascii_digit());
+        if label == "Esc" || is_fkey {
+            function.push((label, key.vk));
+        } else if label.len() == 1
+            && label
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            letters.push((label, key.vk));
+        } else if label.len() == 1
+            && label
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() || c == '-' || c == '=')
+        {
+            numbers.push((label, key.vk));
+        } else if matches!(
+            label,
+            "Tab"
+                | "CapsLock"
+                | "Space"
+                | "Enter"
+                | "Backspace"
+                | "Insert"
+                | "Delete"
+                | "PgUp"
+                | "PgDn"
+                | "Up"
+                | "Down"
+                | "Left"
+                | "Right"
+        ) {
+            navigation.push((label, key.vk));
+        } else {
+            symbols.push((label, key.vk));
+        }
+    }
+    vec![
+        ("Letters", letters),
+        ("Numbers", numbers),
+        ("Function", function),
+        ("Navigation", navigation),
+        ("Symbols", symbols),
+        ("Numpad", NUMPAD_CHOICES.to_vec()),
+    ]
 }
 
 #[cfg(test)]

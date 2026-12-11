@@ -275,12 +275,12 @@ pub const VK_TO_HID: [(u8, u8); 115] = [
     (253, 88),
 ];
 
-/// HID usage for a virtual-key code, if the app converts it.
+/// HID usage for a virtual-key code, when one is known.
 pub fn vk_to_hid_usage(vk: u8) -> Option<u8> {
     VK_TO_HID.iter().find(|(v, _)| *v == vk).map(|(_, h)| *h)
 }
 
-/// Virtual-key code for a HID usage, if the app converts it.
+/// Virtual-key code for a HID usage, when one is known.
 pub fn hid_usage_to_vk(hid: u8) -> Option<u8> {
     VK_TO_HID.iter().find(|(_, h)| *h == hid).map(|(v, _)| *v)
 }

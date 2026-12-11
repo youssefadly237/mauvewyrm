@@ -38,6 +38,20 @@ fn main() {
                 "../assets/fonts/mauvewyrm-icons.ttf"
             ))])
             .expect("failed to register bundled icon font");
+        cx.bind_keys([
+            gpui::KeyBinding::new("backspace", ui::Backspace, Some("TextInput")),
+            gpui::KeyBinding::new("delete", ui::Delete, Some("TextInput")),
+            gpui::KeyBinding::new("left", ui::Left, Some("TextInput")),
+            gpui::KeyBinding::new("right", ui::Right, Some("TextInput")),
+            gpui::KeyBinding::new("shift-left", ui::SelectLeft, Some("TextInput")),
+            gpui::KeyBinding::new("shift-right", ui::SelectRight, Some("TextInput")),
+            gpui::KeyBinding::new("home", ui::Home, Some("TextInput")),
+            gpui::KeyBinding::new("end", ui::End, Some("TextInput")),
+            gpui::KeyBinding::new("cmd-a", ui::SelectAll, Some("TextInput")),
+            gpui::KeyBinding::new("cmd-v", ui::Paste, Some("TextInput")),
+            gpui::KeyBinding::new("cmd-c", ui::Copy, Some("TextInput")),
+            gpui::KeyBinding::new("cmd-x", ui::Cut, Some("TextInput")),
+        ]);
         let workspace = cx.new(|_| Workspace::new());
 
         // App-level background loop: drains tray events and polls the

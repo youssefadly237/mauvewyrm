@@ -5,10 +5,10 @@
 use crate::k;
 use crate::k::k681::keymap::{
     Action, COMMAND_ACTIONS, EMPTY_ENTRY, KeyAction, KeyEntry, LAYER_NAMES, MEDIA_ACTIONS,
-    MODIFIERS, MOUSE_ACTIONS, NUMPAD_CHOICES, decode_entry, entry_label, fn_entry, key_entry,
+    MODIFIERS, MOUSE_ACTIONS, decode_entry, entry_label, fn_entry, key_entry, key_groups,
     modifier_entry,
 };
-use crate::k::k681::layout::{KEYS, key_for_slot};
+use crate::k::k681::layout::key_for_slot;
 use crate::k::k681::ui::preview::{GridClick, GridOptions, LAYER_DOT_COLORS, keyboard_grid};
 use crate::theme;
 use crate::ui;
@@ -23,98 +23,66 @@ pub(crate) struct MappingPanelState {
     pub(crate) selected: Option<u8>,
 }
 
-/// VK codes that encode as modifier-only entries, not plain keys.
-const MODIFIER_VKS: [u8; 8] = [0xA2, 0xA0, 0xA4, 0x5B, 0xA3, 0xA1, 0xA5, 0x5C];
+/// Scroll (wheel up/down) and tilt entries carry a repeat count in
+/// byte 2 when byte3 == 0: emitted steps = byte2 + 1. With byte3 != 0
+/// they emit a single step per activation (byte2 ignored). They
+/// fuzzy-match on type+button so the picker stays active (and click
+/// toggles off) at any count.
+fn is_scroll_entry(e: &KeyEntry) -> bool {
+    e[0] == 0x01 && (e[1] == 0x08 || e[1] == 0x09)
+}
+
+fn is_tilt_entry(e: &KeyEntry) -> bool {
+    e[0] == 0x01 && (e[1] == 0x06 || e[1] == 0x07)
+}
+
+fn is_repeating_entry(e: &KeyEntry) -> bool {
+    is_scroll_entry(e) || is_tilt_entry(e)
+}
+
+fn same_repeating(a: &KeyEntry, b: &KeyEntry) -> bool {
+    is_repeating_entry(a) && is_repeating_entry(b) && a[1] == b[1]
+}
+
+fn entry_steps(e: &KeyEntry) -> u16 {
+    if e[3] != 0 { 1 } else { e[2] as u16 + 1 }
+}
+
+fn with_steps(mut e: KeyEntry, steps: u16) -> KeyEntry {
+    if steps <= 1 {
+        if is_tilt_entry(&e) {
+            e[2] = 0xFF;
+            e[3] = 0x32;
+        } else {
+            e[2] = 0;
+            e[3] = 0;
+        }
+    } else {
+        e[2] = (steps - 1) as u8;
+        e[3] = 0;
+    }
+    e
+}
 
 /// Key choices grouped for findability: letters, numbers, function
 /// row, navigation cluster, symbols, numpad.
-type KeyGroups = Vec<(&'static str, Vec<(&'static str, u8)>)>;
-
-fn key_groups() -> &'static KeyGroups {
-    static GROUPS: std::sync::OnceLock<KeyGroups> = std::sync::OnceLock::new();
-    GROUPS.get_or_init(build_key_groups)
-}
-
-fn build_key_groups() -> KeyGroups {
-    let mut letters = Vec::new();
-    let mut numbers = Vec::new();
-    let mut function = Vec::new();
-    let mut navigation = Vec::new();
-    let mut symbols = Vec::new();
-    for key in KEYS {
-        if key.vk == 0 || key.vk == 0xFA || MODIFIER_VKS.contains(&key.vk) {
-            continue;
-        }
-        let label = key.label;
-        let is_fkey = label.len() > 1
-            && label.starts_with('F')
-            && label[1..].chars().all(|c| c.is_ascii_digit());
-        if label == "Esc" || is_fkey {
-            function.push((label, key.vk));
-        } else if label.len() == 1
-            && label
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic())
-        {
-            letters.push((label, key.vk));
-        } else if label.len() == 1
-            && label
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_digit() || c == '-' || c == '=')
-        {
-            numbers.push((label, key.vk));
-        } else if matches!(
-            label,
-            "Tab"
-                | "CapsLock"
-                | "Space"
-                | "Enter"
-                | "Backspace"
-                | "Insert"
-                | "Delete"
-                | "PgUp"
-                | "PgDn"
-                | "Up"
-                | "Down"
-                | "Left"
-                | "Right"
-        ) {
-            navigation.push((label, key.vk));
-        } else {
-            symbols.push((label, key.vk));
-        }
-    }
-    vec![
-        ("Letters", letters),
-        ("Numbers", numbers),
-        ("Function", function),
-        ("Navigation", navigation),
-        ("Symbols", symbols),
-        ("Numpad", NUMPAD_CHOICES.to_vec()),
-    ]
-}
-
-/// Set entry, clearing it when already active.
 fn toggle_entry(ws: &mut Workspace, layer: u8, slot: u8, entry: KeyEntry) {
-    if ws.matrix_entry(layer, slot) == Some(entry) {
+    let cur = ws.matrix_entry(layer, slot);
+    if cur == Some(entry) || cur.is_some_and(|c| same_repeating(&c, &entry)) {
         ws.set_matrix_entry(layer, slot, EMPTY_ENTRY);
     } else {
         ws.set_matrix_entry(layer, slot, entry);
     }
 }
 
-fn mouse_icon(code: u32) -> Option<char> {
+pub(crate) fn mouse_icon(code: u32) -> Option<char> {
     Some(match code {
         0x11..=0x13 => ui::ICON_CLICK,
         0x14 => ui::ICON_ARROW_LEFT,
         0x15 => ui::ICON_ARROW_RIGHT,
         0x16 | 0x17 => ui::ICON_CLICK,
-        0x19 => ui::ICON_MOUSE_MOVE_UP,
-        0x1a => ui::ICON_MOUSE_MOVE_DOWN,
-        0x1b => ui::ICON_ARROW_LEFT,
-        0x1c => ui::ICON_ARROW_RIGHT,
+        0x19 | 0x1a => ui::ICON_ARROWS_UP_DOWN,
+        0x1b | 0x1c => ui::ICON_ARROWS_LEFT_RIGHT,
         _ => return None,
     })
 }
@@ -194,9 +162,7 @@ struct PickerContext<'a> {
     slot: u8,
 }
 
-fn picker_card(
-    title: &'static str,
-    glyph: char,
+fn picker_row(
     id_prefix: &str,
     actions: &[Action],
     icon_for: impl Fn(&Action) -> Option<char>,
@@ -213,12 +179,13 @@ fn picker_card(
             ),
             action.name,
             icon_for(action),
-            ctx.current == Some(entry),
+            ctx.current
+                .is_some_and(|c| c == entry || same_repeating(&c, &entry)),
             ctx.workspace.clone(),
             move |ws| toggle_entry(ws, ctx.layer, ctx.slot, entry),
         ));
     }
-    ui::group_icon(glyph, title, row)
+    row
 }
 
 fn ws_layer0_entry(state: &MappingPanelState, slot: u8) -> Option<KeyEntry> {
@@ -275,6 +242,8 @@ pub(crate) fn mapping_panel(
             .rounded_sm()
             .cursor_pointer()
             .bg(theme::button_bg(active))
+            .border_1()
+            .border_color(theme::COLOR_BORDER_RAISED)
             .text_color(theme::button_text(active))
             .child(label.to_string())
     };
@@ -512,9 +481,7 @@ pub(crate) fn mapping_panel(
             .child(make_grouped_keys(current_mods, "map-combo", true));
         editor = editor.child(ui::group_icon(ui::ICON_ADD, "Combination", combo_content));
 
-        editor = editor.child(picker_card(
-            "Mouse",
-            ui::ICON_MOUSE,
+        let mut mouse_content = gpui::div().flex().flex_col().gap_2().child(picker_row(
             "map-mouse",
             MOUSE_ACTIONS,
             |a| mouse_icon(a.code),
@@ -525,31 +492,65 @@ pub(crate) fn mapping_panel(
                 slot: s,
             },
         ));
-        editor = editor.child(picker_card(
-            "Media",
+        if let Some(e) = current
+            && is_repeating_entry(&e)
+        {
+            let steps = entry_steps(&e);
+            mouse_content = mouse_content.child(ui::numeric_stepper(ui::NumericStepperParams {
+                id: "map-scroll-steps",
+                label: "Steps",
+                value: format!("{steps}"),
+                workspace: workspace.clone(),
+                label_width: 48.0,
+                input: None,
+                dec: std::rc::Rc::new(move |ws: &mut Workspace| {
+                    if let Some(e) = ws.matrix_entry(layer_b, s)
+                        && is_repeating_entry(&e)
+                    {
+                        let next = entry_steps(&e).saturating_sub(1).max(1);
+                        ws.set_matrix_entry(layer_b, s, with_steps(e, next));
+                    }
+                }) as ui::StepApply,
+                inc: std::rc::Rc::new(move |ws: &mut Workspace| {
+                    if let Some(e) = ws.matrix_entry(layer_b, s)
+                        && is_repeating_entry(&e)
+                    {
+                        let next = (entry_steps(&e) + 1).min(256);
+                        ws.set_matrix_entry(layer_b, s, with_steps(e, next));
+                    }
+                }) as ui::StepApply,
+            }));
+        }
+        editor = editor.child(ui::group_icon(ui::ICON_MOUSE, "Mouse", mouse_content));
+        editor = editor.child(ui::group_icon(
             ui::ICON_DISC,
-            "map-media",
-            MEDIA_ACTIONS,
-            |a| media_icon(a.code),
-            PickerContext {
-                current,
-                workspace: &workspace,
-                layer: layer_b,
-                slot: s,
-            },
+            "Media",
+            picker_row(
+                "map-media",
+                MEDIA_ACTIONS,
+                |a| media_icon(a.code),
+                PickerContext {
+                    current,
+                    workspace: &workspace,
+                    layer: layer_b,
+                    slot: s,
+                },
+            ),
         ));
-        editor = editor.child(picker_card(
-            "Command",
+        editor = editor.child(ui::group_icon(
             ui::ICON_TERMINAL,
-            "map-command",
-            COMMAND_ACTIONS,
-            |a| command_icon(a.code, &a.entry),
-            PickerContext {
-                current,
-                workspace: &workspace,
-                layer: layer_b,
-                slot: s,
-            },
+            "Command",
+            picker_row(
+                "map-command",
+                COMMAND_ACTIONS,
+                |a| command_icon(a.code, &a.entry),
+                PickerContext {
+                    current,
+                    workspace: &workspace,
+                    layer: layer_b,
+                    slot: s,
+                },
+            ),
         ));
 
         let macro_text = match current {

@@ -141,13 +141,17 @@ fn feature_exchange_on(
 }
 
 fn build_write_request(cmd: Command, param: u8, data: &[u8]) -> Vec<u8> {
+    build_write_request_paged(cmd, param, PAGE_COUNT_ONE, PAGE_INDEX_FIRST, data)
+}
+
+fn build_write_request_paged(cmd: Command, param: u8, pages: u8, page: u8, data: &[u8]) -> Vec<u8> {
     let mut request = vec![0u8; PACKET_LEN];
     request[HDR_REPORT_ID] = REPORT_ID;
     request[HDR_COMMAND] = cmd.write_byte();
     request[HDR_PARAM] = param;
     request[HDR_RESERVED] = 0;
-    request[HDR_PAGE_COUNT] = PAGE_COUNT_ONE;
-    request[HDR_PAGE_INDEX] = PAGE_INDEX_FIRST;
+    request[HDR_PAGE_COUNT] = pages;
+    request[HDR_PAGE_INDEX] = page;
     let plen = data.len() as u16;
     let [length_lo, length_hi] = plen.to_le_bytes();
     request[HDR_LENGTH_LO] = length_lo;
@@ -370,6 +374,81 @@ pub fn write_color_groups(data: &[u8]) -> Result<()> {
 /// Write one music color frame (`0x08`): one RGB triplet per key slot.
 pub fn write_music_frame(data: &[u8]) -> Result<()> {
     write_body(Command::ScreenParam, PARAM_NONE, data, MUSIC_FRAME_LEN)
+}
+
+const MACRO_PAGE_LEN: usize = 512;
+
+/// Read one 512-byte macro page over an already-open device.
+fn read_macro_page(dev: &hidapi::HidDevice, page: u8, pages: u8) -> Result<Vec<u8>> {
+    let report = feature_exchange_on(
+        dev,
+        Command::Macro,
+        PARAM_NONE,
+        pages,
+        page,
+        MACRO_PAGE_LEN as u16,
+    )?;
+    Ok(extract_body(&report, MACRO_PAGE_LEN)?.to_vec())
+}
+
+/// Read the full macro blob. The total length is derived from page 0's
+/// header pairs (see `macros::blob_len`), then the remaining pages are
+/// fetched with the correct page count.
+pub fn read_macro_blob() -> Result<Vec<u8>> {
+    let dev = open_device()?;
+    // Probe page 0 first; its header pairs give the true blob length.
+    // If the probe itself fails (firmware may reject a placeholder page
+    // count), fall back to reading the 0x1000-byte default size.
+    if let Ok(first) = read_macro_page(&dev, 0, 1) {
+        let total = super::macros::blob_len(&first).min(super::protocol::MACRO_MAX_LEN);
+        if total <= MACRO_PAGE_LEN {
+            return Ok(first[..total].to_vec());
+        }
+        let pages = total.div_ceil(MACRO_PAGE_LEN) as u8;
+        let mut blob = first;
+        for page in 1..pages {
+            let chunk = read_macro_page(&dev, page, pages)?;
+            let take = (total - blob.len()).min(MACRO_PAGE_LEN);
+            blob.extend_from_slice(&chunk[..take]);
+        }
+        blob.truncate(total);
+        return Ok(blob);
+    }
+    let mut blob = Vec::with_capacity(0x1000);
+    for page in 0..8u8 {
+        blob.extend_from_slice(&read_macro_page(&dev, page, 8)?);
+    }
+    let total = super::macros::blob_len(&blob).min(0x1000);
+    blob.truncate(total);
+    Ok(blob)
+}
+
+/// Write the full macro blob in 512-byte pages (`SetMacro` paging).
+pub fn write_macro_blob(data: &[u8]) -> Result<()> {
+    let dev = open_device()?;
+    let pages = if data.is_empty() {
+        1
+    } else {
+        data.len().div_ceil(MACRO_PAGE_LEN)
+    } as u8;
+    for page in 0..pages {
+        let start = page as usize * MACRO_PAGE_LEN;
+        let end = (start + MACRO_PAGE_LEN).min(data.len());
+        let chunk = if start < data.len() {
+            &data[start..end]
+        } else {
+            &[][..]
+        };
+        let request = build_write_request_paged(Command::Macro, PARAM_NONE, pages, page, chunk);
+        dev.send_feature_report(&request)
+            .map_err(|e| TransportError::Hid(e.to_string()))?;
+        thread::sleep(Duration::from_millis(50));
+        let mut response = vec![0u8; PACKET_LEN];
+        response[HDR_REPORT_ID] = REPORT_ID;
+        dev.get_feature_report(&mut response)
+            .map_err(|e| TransportError::Hid(e.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Persistent-connection music frame writer for streaming.

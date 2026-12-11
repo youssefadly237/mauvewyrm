@@ -3,6 +3,7 @@
 use crate::k;
 use crate::k::k681::planar::planar_to_interleaved;
 use crate::k::k681::ui::effects::{EffectsPanelState, effects_panel};
+use crate::k::k681::ui::macros::{MacrosPanelState, macros_panel};
 use crate::k::k681::ui::mapping::{MappingPanelState, mapping_panel};
 use crate::k::k681::ui::music::{MusicPanelState, music_panel};
 use crate::k::k681::ui::preview::KeyboardPreview;
@@ -183,9 +184,15 @@ impl Render for RootView {
                                             },
                                         )
                                         .into_any_element(),
-                                        DeviceTab::Macros => gpui::div()
-                                            .child("Advanced macros workspace (coming soon).")
-                                            .into_any_element(),
+                                        DeviceTab::Macros => macros_panel(
+                                            self.workspace.clone(),
+                                            MacrosPanelState {
+                                                macros: ws.macros.clone(),
+                                                device_blob: ws.macro_device_blob.clone(),
+                                                selected: ws.macro_selected,
+                                            },
+                                        )
+                                        .into_any_element(),
                                         DeviceTab::Rgb => rgb_panel(
                                             self.workspace.clone(),
                                             scale,
@@ -556,6 +563,41 @@ impl Render for TabBar {
                                         });
                                     })
                                     .detach();
+                                if *tab == DeviceTab::Macros
+                                    && workspace.read(cx).macro_device_blob.is_none()
+                                {
+                                    let workspace_bg = workspace.clone();
+                                    window
+                                        .spawn(cx, async move |cx| {
+                                            let msg = match k::k681::transport::read_macro_blob() {
+                                                Ok(blob) => {
+                                                    match k::k681::macros::decode_blob(&blob) {
+                                                        Ok(defs) => {
+                                                            let count = defs.len();
+                                                            workspace_bg.update(cx, |ws, cx| {
+                                                                ws.macro_device_blob = Some(blob);
+                                                                ws.macro_selected = if count > 0 {
+                                                                    Some(0)
+                                                                } else {
+                                                                    None
+                                                                };
+                                                                ws.macros = Some(defs);
+                                                                cx.notify();
+                                                            });
+                                                            return;
+                                                        }
+                                                        Err(e) => format!("Error: {e}"),
+                                                    }
+                                                }
+                                                Err(e) => format!("Error: {e}"),
+                                            };
+                                            workspace_bg.update(cx, |ws, cx| {
+                                                ws.status = msg;
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
+                                }
                             }
                         }
                     })
