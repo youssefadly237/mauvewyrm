@@ -84,7 +84,8 @@ pub(crate) fn music_panel(
             .unwrap_or_else(|| name.clone()),
     };
     let mut sink_dropdown = gpui::div()
-        .w(px(theme::DROPDOWN_WIDTH))
+        .w_full()
+        .max_w(px(theme::DROPDOWN_WIDTH))
         .on_children_prepainted({
             let bounds_slot = state.sink_toggle_bounds.clone();
             move |bounds, _window, _cx| {
@@ -119,7 +120,8 @@ pub(crate) fn music_panel(
             .flex()
             .flex_col()
             .gap_1()
-            .w(px(theme::DROPDOWN_WIDTH))
+            .w_full()
+            .max_w(px(theme::DROPDOWN_WIDTH))
             .p_2()
             .rounded_sm()
             .bg(theme::COLOR_BG_SIDEBAR)

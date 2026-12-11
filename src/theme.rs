@@ -82,7 +82,7 @@ pub const LABEL_WIDTH: f32 = 150.0;
 /// Compact stepper label width (channel names like "Green").
 pub const CHANNEL_LABEL_WIDTH: f32 = 48.0;
 /// Dropdown field width.
-pub const DROPDOWN_WIDTH: f32 = 420.0;
+pub const DROPDOWN_WIDTH: f32 = 300.0;
 /// Dropdown list maximum height before scrolling.
 pub const DROPDOWN_MAX_HEIGHT: f32 = 200.0;
 /// Level meter bar width.

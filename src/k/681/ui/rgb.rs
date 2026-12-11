@@ -4,7 +4,7 @@ use crate::k::k681::layout::KEYS;
 use crate::k::k681::planar::{planar_to_interleaved, set_slot_color};
 use crate::k::k681::protocol::SELF_DEFINE_LED;
 use crate::k::k681::transport;
-use crate::k::k681::ui::preview::keyboard_grid;
+use crate::k::k681::ui::preview::{GridClick, GridOptions, keyboard_grid};
 use crate::theme;
 use crate::ui;
 use crate::workspace::Workspace;
@@ -187,13 +187,23 @@ pub(crate) fn rgb_panel(
                 .child(read_button)
                 .child(apply_button),
         )
-        .child(keyboard_grid(
-            scale,
-            colors,
-            state.selected,
-            Some(&state.dirty),
-            Some(workspace.clone()),
-        ))
+        .child(
+            gpui::div()
+                .flex()
+                .justify_center()
+                .w_full()
+                .child(keyboard_grid(
+                    scale,
+                    colors,
+                    GridOptions {
+                        selected: state.selected,
+                        dirty: Some(&state.dirty),
+                        click: Some(GridClick::Rgb),
+                        ..Default::default()
+                    },
+                    Some(workspace.clone()),
+                )),
+        )
         .child(
             gpui::div()
                 .flex()
@@ -246,6 +256,7 @@ pub(crate) fn rgb_panel(
     gpui::div()
         .flex()
         .flex_col()
+        .w_full()
         .gap_3()
         .child(
             gpui::div()

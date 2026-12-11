@@ -1,0 +1,716 @@
+//! Per-layer key mapping panel: grid selection plus entry editors
+//! for keys, combinations, mouse, media, and system commands.
+//! Clicking the active item again clears the entry, everywhere.
+
+use crate::k;
+use crate::k::k681::keymap::{
+    Action, COMMAND_ACTIONS, EMPTY_ENTRY, KeyAction, KeyEntry, LAYER_NAMES, MEDIA_ACTIONS,
+    MODIFIERS, MOUSE_ACTIONS, NUMPAD_CHOICES, decode_entry, entry_label, fn_entry, key_entry,
+    modifier_entry,
+};
+use crate::k::k681::layout::{KEYS, key_for_slot};
+use crate::k::k681::ui::preview::{GridClick, GridOptions, LAYER_DOT_COLORS, keyboard_grid};
+use crate::theme;
+use crate::ui;
+use crate::workspace::Workspace;
+use gpui::prelude::*;
+use gpui::{Entity, IntoElement, SharedString, Styled, px};
+
+pub(crate) struct MappingPanelState {
+    pub(crate) matrix: Option<Vec<u8>>,
+    pub(crate) device: Option<Vec<u8>>,
+    pub(crate) layer: u8,
+    pub(crate) selected: Option<u8>,
+}
+
+/// VK codes that encode as modifier-only entries, not plain keys.
+const MODIFIER_VKS: [u8; 8] = [0xA2, 0xA0, 0xA4, 0x5B, 0xA3, 0xA1, 0xA5, 0x5C];
+
+/// Key choices grouped for findability: letters, numbers, function
+/// row, navigation cluster, symbols, numpad.
+type KeyGroups = Vec<(&'static str, Vec<(&'static str, u8)>)>;
+
+fn key_groups() -> &'static KeyGroups {
+    static GROUPS: std::sync::OnceLock<KeyGroups> = std::sync::OnceLock::new();
+    GROUPS.get_or_init(build_key_groups)
+}
+
+fn build_key_groups() -> KeyGroups {
+    let mut letters = Vec::new();
+    let mut numbers = Vec::new();
+    let mut function = Vec::new();
+    let mut navigation = Vec::new();
+    let mut symbols = Vec::new();
+    for key in KEYS {
+        if key.vk == 0 || key.vk == 0xFA || MODIFIER_VKS.contains(&key.vk) {
+            continue;
+        }
+        let label = key.label;
+        let is_fkey = label.len() > 1
+            && label.starts_with('F')
+            && label[1..].chars().all(|c| c.is_ascii_digit());
+        if label == "Esc" || is_fkey {
+            function.push((label, key.vk));
+        } else if label.len() == 1
+            && label
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            letters.push((label, key.vk));
+        } else if label.len() == 1
+            && label
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() || c == '-' || c == '=')
+        {
+            numbers.push((label, key.vk));
+        } else if matches!(
+            label,
+            "Tab"
+                | "CapsLock"
+                | "Space"
+                | "Enter"
+                | "Backspace"
+                | "Insert"
+                | "Delete"
+                | "PgUp"
+                | "PgDn"
+                | "Up"
+                | "Down"
+                | "Left"
+                | "Right"
+        ) {
+            navigation.push((label, key.vk));
+        } else {
+            symbols.push((label, key.vk));
+        }
+    }
+    vec![
+        ("Letters", letters),
+        ("Numbers", numbers),
+        ("Function", function),
+        ("Navigation", navigation),
+        ("Symbols", symbols),
+        ("Numpad", NUMPAD_CHOICES.to_vec()),
+    ]
+}
+
+/// Set entry, clearing it when already active.
+fn toggle_entry(ws: &mut Workspace, layer: u8, slot: u8, entry: KeyEntry) {
+    if ws.matrix_entry(layer, slot) == Some(entry) {
+        ws.set_matrix_entry(layer, slot, EMPTY_ENTRY);
+    } else {
+        ws.set_matrix_entry(layer, slot, entry);
+    }
+}
+
+fn mouse_icon(code: u32) -> Option<char> {
+    Some(match code {
+        0x11..=0x13 => ui::ICON_CLICK,
+        0x14 => ui::ICON_ARROW_LEFT,
+        0x15 => ui::ICON_ARROW_RIGHT,
+        0x16 | 0x17 => ui::ICON_CLICK,
+        0x19 => ui::ICON_MOUSE_MOVE_UP,
+        0x1a => ui::ICON_MOUSE_MOVE_DOWN,
+        0x1b => ui::ICON_ARROW_LEFT,
+        0x1c => ui::ICON_ARROW_RIGHT,
+        _ => return None,
+    })
+}
+
+fn media_icon(code: u32) -> Option<char> {
+    Some(match code {
+        0x21 => ui::ICON_DISC,
+        0x22 => ui::ICON_PLAY,
+        0x23 => ui::ICON_STOP,
+        0x24 => ui::ICON_PREV,
+        0x25 => ui::ICON_NEXT,
+        0x26 => ui::ICON_VOLUME_UP,
+        0x27 => ui::ICON_VOLUME_DOWN,
+        0x28 => ui::ICON_MUTE,
+        0x29 => ui::ICON_BRIGHTNESS,
+        0x2a => ui::ICON_BRIGHTNESS_LOW,
+        0x30 => ui::ICON_EMAIL,
+        0x31 => ui::ICON_CALCULATOR,
+        0x32 => ui::ICON_DESKTOP,
+        0x34 => ui::ICON_HOME,
+        0x35 => ui::ICON_SEARCH,
+        0x36 => ui::ICON_LIST,
+        0x37 => ui::ICON_HISTORY,
+        0x38 => ui::ICON_BOOKMARK,
+        0x39 => ui::ICON_STAR,
+        _ => return None,
+    })
+}
+
+fn command_icon(code: u32, entry: &KeyEntry) -> Option<char> {
+    if code == 0 {
+        return Some(match entry {
+            [0x00, 0x08, 0x0f, 0x00] => ui::ICON_LOCK,
+            [0x07, 0x00, 0x00, 0x02] => ui::ICON_LOCK_COD,
+            [0x07, 0x00, 0x00, 0x04] => ui::ICON_REFRESH,
+            _ => ui::ICON_TERMINAL,
+        });
+    }
+    Some(match code {
+        0x43 => ui::ICON_UNDO,
+        0x48 => ui::ICON_SAVE,
+        0x51 => ui::ICON_CHROME_CLOSE,
+        0x54 => ui::ICON_PLAY,
+        0x55 => ui::ICON_DESKTOP,
+        0x56 => ui::ICON_ZOOM_IN,
+        0x57 => ui::ICON_ZOOM_OUT,
+        0x5a => ui::ICON_PULSE,
+        0x61 => ui::ICON_LOCK,
+        0x64 => ui::ICON_ZOOM_IN,
+        0x65 => ui::ICON_ZOOM_OUT,
+        0x66 => ui::ICON_PULSE,
+        _ => return None,
+    })
+}
+
+fn factory_entry(layer: u8, slot: u8) -> KeyEntry {
+    let factory = match layer {
+        0 => k::k681::transport::FACTORY_LAYER0,
+        1 => k::k681::transport::FACTORY_LAYER1,
+        2 => k::k681::transport::FACTORY_LAYER2,
+        _ => k::k681::transport::FACTORY_LAYER3,
+    };
+    let fo = slot as usize * 4;
+    [
+        factory[fo],
+        factory[fo + 1],
+        factory[fo + 2],
+        factory[fo + 3],
+    ]
+}
+
+/// Picker card; clicking the active item clears its entry.
+struct PickerContext<'a> {
+    current: Option<KeyEntry>,
+    workspace: &'a Entity<Workspace>,
+    layer: u8,
+    slot: u8,
+}
+
+fn picker_card(
+    title: &'static str,
+    glyph: char,
+    id_prefix: &str,
+    actions: &[Action],
+    icon_for: impl Fn(&Action) -> Option<char>,
+    ctx: PickerContext,
+) -> impl IntoElement {
+    let mut row = gpui::div().flex().flex_wrap().gap_1();
+    for action in actions {
+        let entry = action.entry;
+        row = row.child(ui::button_icon(
+            format!(
+                "{id_prefix}-{}-{}",
+                action.code,
+                action.name.replace(' ', "-")
+            ),
+            action.name,
+            icon_for(action),
+            ctx.current == Some(entry),
+            ctx.workspace.clone(),
+            move |ws| toggle_entry(ws, ctx.layer, ctx.slot, entry),
+        ));
+    }
+    ui::group_icon(glyph, title, row)
+}
+
+fn ws_layer0_entry(state: &MappingPanelState, slot: u8) -> Option<KeyEntry> {
+    let m = state.matrix.as_ref()?;
+    let off = slot as usize * 4;
+    m.get(off..off + 4).map(|b| [b[0], b[1], b[2], b[3]])
+}
+
+pub(crate) fn mapping_panel(
+    workspace: Entity<Workspace>,
+    scale: f32,
+    state: MappingPanelState,
+) -> impl IntoElement {
+    let loaded = state.matrix.is_some();
+    let dimmed = if loaded { 1.0 } else { 0.45 };
+    let layer = state.layer as usize;
+    let slot = state.selected;
+    let current: Option<KeyEntry> = slot.zip(state.matrix.as_ref()).and_then(|(s, m)| {
+        let off = layer * k::k681::protocol::MATRIX_LEN + s as usize * 4;
+        m.get(off..off + 4).map(|b| [b[0], b[1], b[2], b[3]])
+    });
+
+    // Per-layer remapped flags: entry differs from the factory entry.
+    let mut remapped = [[false; 4]; 96];
+    if let Some(m) = &state.matrix {
+        let factories: [&[u8]; 4] = [
+            &k::k681::transport::FACTORY_LAYER0,
+            &k::k681::transport::FACTORY_LAYER1,
+            &k::k681::transport::FACTORY_LAYER2,
+            &k::k681::transport::FACTORY_LAYER3,
+        ];
+        for (layer_idx, factory) in factories.iter().enumerate() {
+            for (slot_idx, dots) in remapped.iter_mut().enumerate() {
+                let off = layer_idx * k::k681::protocol::MATRIX_LEN + slot_idx * 4;
+                let f = &factory[slot_idx * 4..slot_idx * 4 + 4];
+                dots[layer_idx] = m.get(off..off + 4) != Some(f);
+            }
+        }
+    }
+
+    let mut dirty_array = [false; 126];
+    if let (Some(w), Some(d)) = (&state.matrix, &state.device) {
+        for (s, dirty_slot) in dirty_array.iter_mut().take(96).enumerate() {
+            let off = layer * k::k681::protocol::MATRIX_LEN + s * 4;
+            *dirty_slot = w.get(off..off + 4) != d.get(off..off + 4);
+        }
+    }
+
+    let button = |id: &str, label: &str, active: bool| {
+        gpui::div()
+            .id(SharedString::from(id.to_string()))
+            .px_3()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .bg(theme::button_bg(active))
+            .text_color(theme::button_text(active))
+            .child(label.to_string())
+    };
+
+    let read_button = button("map-read", "Read device keys", false).on_click({
+        let workspace = workspace.clone();
+        move |_event, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.status = "Reading keys...".to_string();
+                cx.notify();
+            });
+            let workspace_bg = workspace.clone();
+            window
+                .spawn(cx, async move |cx| {
+                    let msg = match k::k681::transport::read_all_matrix() {
+                        Ok(matrix) => {
+                            let count = matrix.len();
+                            workspace_bg.update(cx, |ws, cx| {
+                                ws.matrix_device = Some(matrix.clone());
+                                ws.matrix_body = Some(matrix);
+                                ws.status = format!("Read {count} bytes of keys");
+                                cx.notify();
+                            });
+                            return;
+                        }
+                        Err(e) => format!("Error: {e}"),
+                    };
+                    workspace_bg.update(cx, |ws, cx| {
+                        ws.status = msg;
+                        cx.notify();
+                    });
+                })
+                .detach();
+        }
+    });
+
+    let apply_button = button("map-apply", "Apply changes", true).on_click({
+        let workspace = workspace.clone();
+        move |_event, window, cx| {
+            let (dirty_layers, matrix) = {
+                let ws = workspace.read(cx);
+                (ws.dirty_matrix_layers(), ws.matrix_body.clone())
+            };
+            if dirty_layers.is_empty() || matrix.is_none() {
+                workspace.update(cx, |ws, cx| {
+                    ws.status = "No mapping changes".to_string();
+                    cx.notify();
+                });
+                return;
+            }
+            workspace.update(cx, |ws, cx| {
+                ws.status = "Applying keys...".to_string();
+                cx.notify();
+            });
+            let workspace_bg = workspace.clone();
+            window
+                .spawn(cx, async move |cx| {
+                    let matrix = matrix.unwrap();
+                    let mut result: Result<(), String> = Ok(());
+                    for layer in &dirty_layers {
+                        let start = *layer as usize * k::k681::protocol::MATRIX_LEN;
+                        let slice = &matrix[start..start + k::k681::protocol::MATRIX_LEN];
+                        if let Err(e) = k::k681::transport::write_matrix(*layer, slice) {
+                            result = Err(format!("Error: {e}"));
+                            break;
+                        }
+                    }
+                    let msg = match result {
+                        Ok(()) => {
+                            workspace_bg.update(cx, |ws, cx| {
+                                ws.matrix_device = Some(matrix.clone());
+                                ws.status = "Mapping applied".to_string();
+                                cx.notify();
+                            });
+                            return;
+                        }
+                        Err(e) => e,
+                    };
+                    workspace_bg.update(cx, |ws, cx| {
+                        ws.status = msg;
+                        cx.notify();
+                    });
+                })
+                .detach();
+        }
+    });
+
+    let clear_button = {
+        let layer_b = state.layer;
+        ui::button_icon(
+            "map-clear".to_string(),
+            "Clear to default",
+            Some(ui::ICON_TRASH),
+            false,
+            workspace.clone(),
+            move |ws| {
+                if let Some(s) = slot {
+                    ws.set_matrix_entry(layer_b, s, factory_entry(layer_b, s));
+                }
+            },
+        )
+    };
+
+    let mut layer_row = gpui::div()
+        .flex()
+        .flex_wrap()
+        .flex_none()
+        .min_w(px(0.))
+        .items_center()
+        .gap_1();
+    for (idx, name) in LAYER_NAMES.iter().enumerate() {
+        let active = state.layer as usize == idx;
+        let workspace_b = workspace.clone();
+        layer_row = layer_row.child(
+            gpui::div()
+                .id(SharedString::from(format!("map-layer-{name}")))
+                .px_3()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(theme::button_bg(active))
+                .text_color(theme::button_text(active))
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    gpui::div()
+                        .w(px(8.))
+                        .h(px(8.))
+                        .rounded_full()
+                        .bg(LAYER_DOT_COLORS[idx]),
+                )
+                .child(name.to_string())
+                .on_click(move |_event, _window, cx| {
+                    workspace_b.update(cx, |ws, cx| {
+                        ws.mapping_layer = idx as u8;
+                        cx.notify();
+                    });
+                }),
+        );
+    }
+
+    let selected_label = slot
+        .and_then(|s| key_for_slot(s).map(|k| format!("{} (slot {})", k.label, s)))
+        .unwrap_or_else(|| "none".to_string());
+    let current_label = current
+        .as_ref()
+        .map(entry_label)
+        .unwrap_or_else(|| "none".to_string());
+    let current_mods = match current {
+        Some(e) => match decode_entry(&e) {
+            KeyAction::Key { modifiers, .. } => modifiers,
+            _ => 0,
+        },
+        None => 0,
+    };
+
+    let groups = key_groups();
+
+    // Grouped key picker. `combo` picks the entry written for a key
+    // button: plain (mods 0, toggle clears) or combination (current
+    // modifiers; toggling the active key off leaves a modifier-only
+    // entry with those modifiers).
+    let make_grouped_keys = |modifiers: u8, prefix: &str, combo: bool| {
+        let mut root = gpui::div().flex().flex_col().gap_2();
+        for (group_name, choices) in groups.iter() {
+            let mut row = gpui::div().flex().flex_wrap().gap_1();
+            for (name, vk) in choices {
+                let layer_b = state.layer;
+                let Some(slot_b) = slot else { continue };
+                let Some(entry) = key_entry(modifiers, *vk, 0) else {
+                    continue;
+                };
+                let active = current == Some(entry);
+                let workspace_b = workspace.clone();
+                let on_second = move |ws: &mut Workspace| {
+                    if combo {
+                        if ws.matrix_entry(layer_b, slot_b) == Some(entry) {
+                            ws.set_matrix_entry(layer_b, slot_b, modifier_entry(modifiers));
+                        } else {
+                            ws.set_matrix_entry(layer_b, slot_b, entry);
+                        }
+                    } else {
+                        toggle_entry(ws, layer_b, slot_b, entry);
+                    }
+                };
+                row = row.child(ui::button_icon(
+                    format!("{prefix}-{vk}"),
+                    name,
+                    None,
+                    active,
+                    workspace_b,
+                    on_second,
+                ));
+            }
+            root = root.child(ui::section_label(group_name)).child(row);
+        }
+        root
+    };
+
+    let mut editor = gpui::div().flex().flex_col().gap_3().opacity(dimmed);
+    if let Some(s) = slot {
+        let layer_b = state.layer;
+        editor = editor.child(ui::group_icon(
+            ui::ICON_KEYBOARD,
+            "Key",
+            make_grouped_keys(0, "map-key", false),
+        ));
+
+        let mut mod_row = gpui::div().flex().flex_wrap().gap_1();
+        for (name, bit) in MODIFIERS {
+            let active = current_mods & bit != 0;
+            let workspace_b = workspace.clone();
+            mod_row = mod_row.child(ui::button(
+                format!("map-mod-{name}"),
+                name.to_string(),
+                active,
+                workspace_b,
+                move |ws| {
+                    let cur = ws.matrix_entry(layer_b, s).unwrap_or([0, 0, 0, 0]);
+                    if cur[0] == 0 {
+                        let mods = cur[1] ^ bit;
+                        ws.set_matrix_entry(layer_b, s, [cur[0], mods, cur[2], cur[3]]);
+                    } else {
+                        ws.status = "Modifiers apply to key entries".to_string();
+                    }
+                },
+            ));
+        }
+        let combo_content = gpui::div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(mod_row)
+            .child(make_grouped_keys(current_mods, "map-combo", true));
+        editor = editor.child(ui::group_icon(ui::ICON_ADD, "Combination", combo_content));
+
+        editor = editor.child(picker_card(
+            "Mouse",
+            ui::ICON_MOUSE,
+            "map-mouse",
+            MOUSE_ACTIONS,
+            |a| mouse_icon(a.code),
+            PickerContext {
+                current,
+                workspace: &workspace,
+                layer: layer_b,
+                slot: s,
+            },
+        ));
+        editor = editor.child(picker_card(
+            "Media",
+            ui::ICON_DISC,
+            "map-media",
+            MEDIA_ACTIONS,
+            |a| media_icon(a.code),
+            PickerContext {
+                current,
+                workspace: &workspace,
+                layer: layer_b,
+                slot: s,
+            },
+        ));
+        editor = editor.child(picker_card(
+            "Command",
+            ui::ICON_TERMINAL,
+            "map-command",
+            COMMAND_ACTIONS,
+            |a| command_icon(a.code, &a.entry),
+            PickerContext {
+                current,
+                workspace: &workspace,
+                layer: layer_b,
+                slot: s,
+            },
+        ));
+
+        let macro_text = match current {
+            Some(e) => match decode_entry(&e) {
+                KeyAction::Macro { kind, id } => format!("Macro {id} (kind {kind})"),
+                _ => "Assign macros from the Macros tab.".to_string(),
+            },
+            None => "Assign macros from the Macros tab.".to_string(),
+        };
+        editor = editor.child(ui::group_icon(
+            ui::ICON_LIST,
+            "Macro",
+            gpui::div()
+                .text_sm()
+                .text_color(theme::COLOR_TEXT_MUTED)
+                .child(macro_text),
+        ));
+
+        let factory_entry = factory_entry(layer_b, s);
+        let layer0_entry = ws_layer0_entry(&state, s);
+        let layer_keys = gpui::div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .child(ui::button_icon(
+                "map-fn1".to_string(),
+                "FN1 layer key",
+                Some(ui::ICON_LAYERS),
+                layer0_entry == Some(fn_entry(0)),
+                workspace.clone(),
+                move |ws| {
+                    if ws.matrix_entry(0, s) == Some(fn_entry(0)) {
+                        for l in 0..=2 {
+                            ws.set_matrix_entry(l, s, EMPTY_ENTRY);
+                        }
+                    } else {
+                        ws.set_fn_assignment(s, 0);
+                    }
+                },
+            ))
+            .child(ui::button_icon(
+                "map-fn2".to_string(),
+                "FN2 layer key",
+                Some(ui::ICON_LAYERS),
+                layer0_entry == Some(fn_entry(1)),
+                workspace.clone(),
+                move |ws| {
+                    if ws.matrix_entry(0, s) == Some(fn_entry(1)) {
+                        for l in 0..=2 {
+                            ws.set_matrix_entry(l, s, EMPTY_ENTRY);
+                        }
+                    } else {
+                        ws.set_fn_assignment(s, 1);
+                    }
+                },
+            ))
+            .child(ui::button(
+                "map-factory".to_string(),
+                "Reset key to factory".to_string(),
+                current == Some(factory_entry),
+                workspace.clone(),
+                move |ws| ws.set_matrix_entry(layer_b, s, factory_entry),
+            ));
+        editor = editor.child(ui::group_icon(ui::ICON_TIMER, "Layer keys", layer_keys));
+    } else {
+        editor = editor.child(
+            gpui::div()
+                .text_sm()
+                .text_color(theme::COLOR_TEXT_MUTED)
+                .child("Click a key on the keyboard to edit its assignment."),
+        );
+    }
+
+    // Per-slot entries across layers, formatted into hover text on demand.
+    let mut hover_entries = [[EMPTY_ENTRY; 4]; 96];
+    if let Some(m) = &state.matrix {
+        for (slot_idx, entries) in hover_entries.iter_mut().enumerate() {
+            for (layer_idx, entry) in entries.iter_mut().enumerate() {
+                let off = layer_idx * k::k681::protocol::MATRIX_LEN + slot_idx * 4;
+                if let Some(bytes) = m.get(off..off + 4) {
+                    *entry = [bytes[0], bytes[1], bytes[2], bytes[3]];
+                }
+            }
+        }
+    }
+
+    gpui::div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap_3()
+        .child(
+            gpui::div()
+                .flex()
+                .flex_wrap()
+                .items_start()
+                .gap_3()
+                .child(
+                    gpui::div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap_1()
+                        .child(gpui::div().text_xl().child("Mapping"))
+                        .child(
+                            gpui::div()
+                                .text_sm()
+                                .text_color(theme::COLOR_TEXT_MUTED)
+                                .child(
+                                    "Per-layer key assignments. Click the active item again to clear it. Apply writes changed layers in full from the device read-back.",
+                                ),
+                        ),
+                )
+                .child(layer_row),
+        )
+        .child(
+            gpui::div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(read_button)
+                .child(gpui::div().flex_1())
+                .child(
+                    gpui::div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_2()
+                        .child(clear_button)
+                        .child(apply_button),
+                ),
+        )
+        .child(
+            gpui::div()
+                .flex()
+                .justify_center()
+                .w_full()
+                .child(keyboard_grid(
+                    scale,
+                    Vec::new(),
+                    GridOptions {
+                        selected: state.selected,
+                        dirty: Some(&dirty_array),
+                        layer_dots: Some(&remapped),
+                        hover_entries: state.matrix.as_ref().map(|_| &hover_entries[..]),
+                        click: Some(GridClick::Mapping),
+                    },
+                    Some(workspace.clone()),
+                )),
+        )
+        .child(
+            gpui::div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(ui::section_label("Selected"))
+                .child(selected_label)
+                .child(ui::section_label("Assignment"))
+                .child(current_label),
+        )
+        .child(editor)
+}

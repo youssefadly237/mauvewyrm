@@ -1,5 +1,6 @@
 //! Keyboard preview grid rendering.
 
+use crate::k::k681::keymap::{KeyEntry, LAYER_NAMES, entry_label};
 use crate::k::k681::layout::{CANVAS_H, CANVAS_W, KEYS, KNOB};
 use crate::k::k681::protocol::MUSIC_FRAME_LEN;
 use crate::k::k681::transport;
@@ -17,20 +18,90 @@ pub(crate) struct KeyboardPreview {
 
 impl RenderOnce for KeyboardPreview {
     fn render(self, _window: &mut Window, _cx: &mut gpui::App) -> impl IntoElement {
-        keyboard_grid(self.scale, self.colors, None, None, None)
+        keyboard_grid(self.scale, self.colors, GridOptions::default(), None)
     }
 }
 
 /// Keyboard grid rendering. `colors` is interleaved RGB per slot
-/// (378 bytes). When `workspace` is given, keys are clickable
-/// selectors that set the RGB editor's selected slot and edit color.
+/// (378 bytes). With a workspace, keys are clickable per `GridOptions`.
+/// What clicking a key does in the grid.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GridClick {
+    /// RGB editor color selection.
+    Rgb,
+    /// Mapping slot selection.
+    Mapping,
+}
+
+/// Dot color per layer for remapped-entry indicators.
+pub(crate) const LAYER_DOT_COLORS: [gpui::Rgba; 4] = [
+    theme::COLOR_TEXT_ACTIVE,
+    theme::COLOR_LEVEL_MID,
+    theme::COLOR_LEVEL_LOW,
+    theme::COLOR_BG_ACTIVE,
+];
+
+/// Display options for the keyboard grid.
+#[derive(Default)]
+pub(crate) struct GridOptions<'a> {
+    pub selected: Option<u8>,
+    pub dirty: Option<&'a [bool; 126]>,
+    /// Per-slot per-layer remapped flags for dot indicators.
+    pub layer_dots: Option<&'a [[bool; 4]]>,
+    /// Per-slot entries across the four layers, for hover text.
+    pub hover_entries: Option<&'a [[KeyEntry; 4]]>,
+    pub click: Option<GridClick>,
+}
+
+fn key_label_for_slot(slot: u8) -> String {
+    KEYS.iter()
+        .find(|k| k.slot == slot)
+        .map(|k| format!("{} (slot {})", k.label, slot))
+        .unwrap_or_else(|| format!("slot {slot}"))
+}
+
+/// Tooltip content: a key's per-layer assignments.
+struct GridTooltip {
+    lines: Vec<String>,
+}
+
+impl Render for GridTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        gpui::div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded_sm()
+            .bg(theme::COLOR_BG_INSET)
+            .border_1()
+            .border_color(theme::COLOR_BORDER_RAISED)
+            .children(self.lines.iter().enumerate().map(|(idx, line)| {
+                gpui::div()
+                    .text_xs()
+                    .text_color(if idx == 0 {
+                        theme::COLOR_TEXT_ACTIVE
+                    } else {
+                        theme::COLOR_TEXT
+                    })
+                    .child(line.clone())
+            }))
+    }
+}
+
 pub(crate) fn keyboard_grid(
     scale: f32,
     colors: Vec<u8>,
-    selected: Option<u8>,
-    dirty: Option<&[bool; 126]>,
+    options: GridOptions,
     workspace: Option<Entity<Workspace>>,
 ) -> impl IntoElement {
+    let GridOptions {
+        selected,
+        dirty,
+        layer_dots,
+        hover_entries,
+        click,
+    } = options;
     let mut container = gpui::div()
         .relative()
         .w(gpui::px(CANVAS_W * scale))
@@ -104,14 +175,56 @@ pub(crate) fn keyboard_grid(
                     .rounded_sm()
                     .text_size(gpui::px(font_size))
                     .overflow_hidden()
-                    .child(glyph),
+                    .flex_col()
+                    .child(glyph)
+                    .child({
+                        let mut row = gpui::div().flex().items_center().justify_center();
+                        if let Some(dots) = layer_dots
+                            && let Some(slot_dots) = dots.get(slot)
+                        {
+                            for (idx, on) in slot_dots.iter().enumerate() {
+                                if *on {
+                                    row = row.child(
+                                        gpui::div()
+                                            .w(gpui::px(2.5 * scale))
+                                            .h(gpui::px(2.5 * scale))
+                                            .mx(gpui::px(0.75 * scale))
+                                            .rounded_full()
+                                            .bg(LAYER_DOT_COLORS[idx]),
+                                    );
+                                }
+                            }
+                        }
+                        row
+                    }),
             );
+        if let Some(entries) = hover_entries
+            && let Some(slot_entries) = entries.get(slot)
+        {
+            let slot_entries = *slot_entries;
+            let slot_label = key_label_for_slot(key.slot);
+            key_div = key_div.tooltip(move |_window, cx| {
+                let mut lines = vec![slot_label.clone()];
+                for (idx, name) in LAYER_NAMES.iter().enumerate() {
+                    lines.push(format!("{name}: {}", entry_label(&slot_entries[idx])));
+                }
+                let lines = lines.clone();
+                cx.new(|_| GridTooltip { lines }).into()
+            });
+        }
         if let Some(workspace) = &workspace {
             let workspace = workspace.clone();
             let slot_u8 = key.slot;
             key_div = key_div
                 .cursor_pointer()
                 .on_click(move |_event, window, cx| {
+                    if click == Some(GridClick::Mapping) {
+                        workspace.update(cx, |ws, cx| {
+                            ws.mapping_selected = Some(slot_u8);
+                            cx.notify();
+                        });
+                        return;
+                    }
                     workspace.update(cx, |ws, cx| {
                         ws.rgb_selected = Some(slot_u8);
                         if let Some(body) = &ws.rgb_body {

@@ -261,6 +261,7 @@ pub(crate) fn settings_panel(
             gpui::div()
                 .flex()
                 .items_center()
+                .flex_wrap()
                 .gap_3()
                 .child(ui::numeric_stepper(ui::NumericStepperParams {
                     id: "set-sensitivity",
@@ -305,6 +306,7 @@ pub(crate) fn settings_panel(
             gpui::div()
                 .flex()
                 .items_center()
+                .flex_wrap()
                 .gap_3()
                 .child(ui::numeric_stepper(ui::NumericStepperParams {
                     id: "set-sleep",

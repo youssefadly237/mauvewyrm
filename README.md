@@ -18,7 +18,7 @@ because I don't own it, but contributions are welcome
 > Parts of this project were generated or assisted by AI tools, in un-orthodox
 > way, dw I will be cleaning them later, I am just iterating fast rn, so I may
 > force push, and refactor the code heavily. More docs and guides will be
-> available later too. also macros and mapping are not wired yet but RE is done.
+> available later too. also macros is not wired yet but RE is done.
 
 ## Supported hardware
 

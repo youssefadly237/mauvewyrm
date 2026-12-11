@@ -113,6 +113,10 @@ pub(crate) struct Workspace {
     pub(crate) led_pending: bool,
     pub(crate) led_last_edit: Option<std::time::Instant>,
     pub(crate) fx_rgb_table: Option<Vec<u8>>,
+    pub(crate) matrix_body: Option<Vec<u8>>,
+    pub(crate) matrix_device: Option<Vec<u8>>,
+    pub(crate) mapping_layer: u8,
+    pub(crate) mapping_selected: Option<u8>,
     pub(crate) window_handle: Option<gpui::AnyWindowHandle>,
     pub(crate) window_visible: bool,
     pub(crate) quit_requested: bool,
@@ -152,6 +156,10 @@ impl Workspace {
             led_write_gen: 0,
             device_name: None,
             led_pending: false,
+            matrix_body: None,
+            matrix_device: None,
+            mapping_layer: 0,
+            mapping_selected: None,
             led_last_edit: None,
             fx_rgb_table: None,
             window_handle: None,
@@ -272,6 +280,52 @@ impl Workspace {
         Some(k::k681::protocol::RGB_RECORD_LEN * (position + 1))
     }
 
+    /// Working-copy matrix entry for one slot (layers concatenated).
+    pub(crate) fn matrix_entry(&self, layer: u8, slot: u8) -> Option<k::k681::keymap::KeyEntry> {
+        let body = self.matrix_body.as_ref()?;
+        let off = layer as usize * k::k681::protocol::MATRIX_LEN + slot as usize * 4;
+        let bytes = body.get(off..off + 4)?;
+        Some([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+
+    /// Set one working-copy matrix entry.
+    pub(crate) fn set_matrix_entry(
+        &mut self,
+        layer: u8,
+        slot: u8,
+        entry: k::k681::keymap::KeyEntry,
+    ) {
+        let off = layer as usize * k::k681::protocol::MATRIX_LEN + slot as usize * 4;
+        if let Some(body) = &mut self.matrix_body
+            && body.len() >= off + 4
+        {
+            body[off..off + 4].copy_from_slice(&entry);
+        }
+    }
+
+    /// Assign an FN-layer key (variant 0 = FN1, 1 = FN2) in layers 0-2.
+    pub(crate) fn set_fn_assignment(&mut self, slot: u8, variant: u8) {
+        for layer in 0..=2 {
+            self.set_matrix_entry(layer, slot, k::k681::keymap::fn_entry(variant));
+        }
+    }
+
+    /// Layers whose working copy differs from the device copy.
+    pub(crate) fn dirty_matrix_layers(&self) -> Vec<u8> {
+        (0..k::k681::protocol::MATRIX_LAYER_COUNT)
+            .filter(|&layer| {
+                let start = layer as usize * k::k681::protocol::MATRIX_LEN;
+                match (&self.matrix_body, &self.matrix_device) {
+                    (Some(w), Some(d)) => {
+                        w.get(start..start + k::k681::protocol::MATRIX_LEN)
+                            != d.get(start..start + k::k681::protocol::MATRIX_LEN)
+                    }
+                    _ => false,
+                }
+            })
+            .collect()
+    }
+
     /// Edit one byte of the working LED block and schedule a
     /// debounced write (flushed by the background poll loop).
     pub(crate) fn edit_led_byte(&mut self, offset: usize, edit: impl Fn(u8) -> u8) {
@@ -345,6 +399,23 @@ mod tests {
         ws.set_rgb_edit([10, 20, 30]);
         assert!(!ws.rgb_dirty[5]);
     }
+    #[test]
+    fn matrix_entry_edit_and_dirty_tracking() {
+        let mut ws = Workspace::new();
+        let body = vec![0u8; 2048];
+        ws.matrix_body = Some(body.clone());
+        ws.matrix_device = Some(body);
+        assert!(ws.dirty_matrix_layers().is_empty());
+        ws.set_matrix_entry(0, 60, [0x00, 0x01, 0x00, 0x06]);
+        assert_eq!(ws.matrix_entry(0, 60), Some([0x00, 0x01, 0x00, 0x06]));
+        assert_eq!(ws.dirty_matrix_layers(), vec![0]);
+        ws.set_fn_assignment(65, 1);
+        assert_eq!(ws.matrix_entry(0, 65), Some([0x0d, 0x01, 0x00, 0x00]));
+        assert_eq!(ws.matrix_entry(2, 65), Some([0x0d, 0x01, 0x00, 0x00]));
+        assert_eq!(ws.matrix_entry(3, 65), Some([0x00, 0x00, 0x00, 0x00]));
+        assert_eq!(ws.dirty_matrix_layers(), vec![0, 1, 2]);
+    }
+
     #[test]
     fn device_tab_sets_are_distinct() {
         assert!(DeviceKind::K681.tabs().contains(&DeviceTab::Rgb));

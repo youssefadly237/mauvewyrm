@@ -10,8 +10,7 @@ use crate::theme;
 use gpui::prelude::*;
 use gpui::{Entity, IntoElement, SharedString, Styled, px};
 
-/// Bordered section card with a heading, for grouping related controls.
-pub fn group(title: &str, content: impl IntoElement) -> impl IntoElement {
+fn group_shell(header: impl IntoElement, content: impl IntoElement) -> impl IntoElement {
     gpui::div()
         .flex()
         .flex_col()
@@ -21,8 +20,26 @@ pub fn group(title: &str, content: impl IntoElement) -> impl IntoElement {
         .bg(theme::COLOR_BG_SIDEBAR)
         .border_1()
         .border_color(theme::COLOR_BORDER)
-        .child(section_label(title))
+        .child(header)
         .child(content)
+}
+
+/// Bordered section card with a heading, for grouping related controls.
+pub fn group(title: &str, content: impl IntoElement) -> impl IntoElement {
+    group_shell(section_label(title), content)
+}
+
+/// Section card with an icon heading.
+pub fn group_icon(glyph: char, title: &str, content: impl IntoElement) -> impl IntoElement {
+    group_shell(
+        gpui::div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(icon(glyph, 14.0, theme::COLOR_TEXT_MUTED))
+            .child(section_label(title)),
+        content,
+    )
 }
 
 /// Muted small section heading.
@@ -197,6 +214,38 @@ pub fn button(
         .bg(theme::button_bg(active))
         .text_color(theme::button_text(active))
         .child(label)
+        .on_click({
+            let workspace = workspace.clone();
+            move |_event, _window, cx| {
+                apply_and_push_music_config(&workspace, cx, &apply);
+            }
+        })
+}
+
+/// Toggle/push button with an optional leading icon glyph.
+pub fn button_icon(
+    id: String,
+    label: &str,
+    glyph: Option<char>,
+    active: bool,
+    workspace: Entity<Workspace>,
+    apply: impl Fn(&mut Workspace) + 'static,
+) -> impl IntoElement {
+    let fg = theme::button_text(active);
+    let mut row = gpui::div().flex().items_center().gap_1();
+    if let Some(glyph) = glyph {
+        row = row.child(icon(glyph, 13.0, fg));
+    }
+    row = row.child(label.to_string());
+    gpui::div()
+        .id(SharedString::from(id))
+        .px_3()
+        .py_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .bg(theme::button_bg(active))
+        .text_color(fg)
+        .child(row)
         .on_click({
             let workspace = workspace.clone();
             move |_event, _window, cx| {

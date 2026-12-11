@@ -5,31 +5,25 @@
 //! The tables list the action codes the firmware accepts for each
 //! family, with display names for pickers.
 
+use super::layout::KEYS;
 use super::protocol::{hid_usage_to_vk, vk_to_hid_usage};
 
 /// One 4-byte matrix entry.
 pub type KeyEntry = [u8; 4];
 
-/// A mouse action: action code, hardware entry, display name.
-pub struct MouseAction {
+/// Picker action: action code, hardware entry, display name.
+pub struct Action {
     pub code: u32,
     pub entry: KeyEntry,
     pub name: &'static str,
 }
 
-/// A media action: action code, hardware entry, display name.
-pub struct MediaAction {
-    pub code: u32,
-    pub entry: KeyEntry,
-    pub name: &'static str,
-}
-
-/// A system command action: action code, hardware entry, display name.
-pub struct CommandAction {
-    pub code: u32,
-    pub entry: KeyEntry,
-    pub name: &'static str,
-}
+/// Mouse action table entry.
+pub type MouseAction = Action;
+/// Media action table entry.
+pub type MediaAction = Action;
+/// System command table entry.
+pub type CommandAction = Action;
 
 /// Mouse actions. Byte 1 of the entry behaves like a button number
 /// (1 = left); byte 2 is a
@@ -402,6 +396,105 @@ pub fn decode_entry(entry: &KeyEntry) -> KeyAction {
 /// VK code for a HID usage in a decoded key entry, if convertible.
 pub fn hid_to_vk(hid: u8) -> Option<u8> {
     hid_usage_to_vk(hid)
+}
+
+pub const LAYER_NAMES: [&str; 4] = ["Default", "FN1", "FN2", "Tap"];
+
+/// Modifier bits in entry byte 1, in display order.
+pub const MODIFIERS: [(&str, u8); 8] = [
+    ("LCtrl", 0x01),
+    ("LShift", 0x02),
+    ("LAlt", 0x04),
+    ("LWin", 0x08),
+    ("RCtrl", 0x10),
+    ("RShift", 0x20),
+    ("RAlt", 0x40),
+    ("RWin", 0x80),
+];
+
+/// Numpad VK choices with display labels (no physical keys on the board).
+pub const NUMPAD_CHOICES: &[(&str, u8)] = &[
+    ("Num0", 0x60),
+    ("Num1", 0x61),
+    ("Num2", 0x62),
+    ("Num3", 0x63),
+    ("Num4", 0x64),
+    ("Num5", 0x65),
+    ("Num6", 0x66),
+    ("Num7", 0x67),
+    ("Num8", 0x68),
+    ("Num9", 0x69),
+    ("NumLock", 0x90),
+    ("Num/", 0x6F),
+    ("Num*", 0x6A),
+    ("Num-", 0x6D),
+    ("Num+", 0x6B),
+    ("Num.", 0x6E),
+    ("NumEnter", 0xFD),
+];
+
+fn vk_name(vk: u8) -> String {
+    if let Some(key) = KEYS.iter().find(|k| k.vk == vk) {
+        return key.label.to_string();
+    }
+    if let Some((name, _)) = NUMPAD_CHOICES.iter().find(|(_, v)| *v == vk) {
+        return name.to_string();
+    }
+    format!("VK 0x{vk:02X}")
+}
+
+/// Human-readable label for one matrix entry.
+pub fn entry_label(entry: &KeyEntry) -> String {
+    match decode_entry(entry) {
+        KeyAction::Empty => "No assignment".to_string(),
+        KeyAction::Key {
+            modifiers,
+            second,
+            first,
+        } => {
+            let mut parts: Vec<String> = MODIFIERS
+                .iter()
+                .filter(|(_, bit)| modifiers & bit != 0)
+                .map(|(name, _)| name.to_string())
+                .collect();
+            for hid in [second, first] {
+                if hid != 0 {
+                    match hid_to_vk(hid) {
+                        Some(vk) => parts.push(vk_name(vk)),
+                        None => parts.push(format!("HID 0x{hid:02X}")),
+                    }
+                }
+            }
+            if parts.is_empty() {
+                "No assignment".to_string()
+            } else {
+                parts.join(" + ")
+            }
+        }
+        KeyAction::Mouse(_) => MOUSE_ACTIONS
+            .iter()
+            .find(|a| &a.entry == entry)
+            .map(|a| a.name.to_string())
+            .unwrap_or_else(|| "Mouse action".to_string()),
+        KeyAction::Media(usage) => MEDIA_ACTIONS
+            .iter()
+            .find(|a| &a.entry == entry)
+            .map(|a| a.name.to_string())
+            .unwrap_or_else(|| format!("Media 0x{usage:04X}")),
+        KeyAction::Command(_) => COMMAND_ACTIONS
+            .iter()
+            .find(|a| &a.entry == entry)
+            .map(|a| a.name.to_string())
+            .unwrap_or_else(|| "Command".to_string()),
+        KeyAction::Macro { kind, id } => format!("Macro {id} (kind {kind})"),
+        KeyAction::FnKey(0) => "FN1 layer key".to_string(),
+        KeyAction::FnKey(1) => "FN2 layer key".to_string(),
+        KeyAction::FnKey(v) => format!("Layer key variant {v}"),
+        KeyAction::Raw(_) => format!(
+            "{:02X} {:02X} {:02X} {:02X}",
+            entry[0], entry[1], entry[2], entry[3]
+        ),
+    }
 }
 
 #[cfg(test)]

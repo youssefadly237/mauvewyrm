@@ -3,6 +3,7 @@
 use crate::k;
 use crate::k::k681::planar::planar_to_interleaved;
 use crate::k::k681::ui::effects::{EffectsPanelState, effects_panel};
+use crate::k::k681::ui::mapping::{MappingPanelState, mapping_panel};
 use crate::k::k681::ui::music::{MusicPanelState, music_panel};
 use crate::k::k681::ui::preview::KeyboardPreview;
 use crate::k::k681::ui::rgb::{RgbPanelState, rgb_panel};
@@ -88,12 +89,13 @@ impl Render for RootView {
         };
 
         let available_w_raw: f32 = window.bounds().size.width.into();
+        let sidebar_visible = sidebar_open && available_w_raw >= 640.0;
         let mut available_w = available_w_raw;
-        if sidebar_open {
+        if sidebar_visible {
             available_w -= theme::SIDEBAR_WIDTH;
         }
         let available_w = (available_w - 48.0).max(320.0);
-        let scale = (available_w / k::k681::layout::CANVAS_W).clamp(0.55, 2.2);
+        let scale = (available_w / k::k681::layout::CANVAS_W).clamp(0.15, 2.2);
 
         gpui::div()
             .size_full()
@@ -134,7 +136,7 @@ impl Render for RootView {
                     .flex()
                     .flex_1()
                     .min_h(px(0.))
-                    .child(if sidebar_open {
+                    .child(if sidebar_visible {
                         self.sidebar.clone().into_any_element()
                     } else {
                         gpui::div().w(px(0.)).into_any_element()
@@ -144,15 +146,18 @@ impl Render for RootView {
                             .flex_1()
                             .flex()
                             .flex_col()
+                            .min_w(px(0.))
                             .min_h(px(0.))
                             .child(self.tabbar.clone())
                             .child(
                                 gpui::div()
                                     .id(SharedString::from("main-scroll"))
                                     .flex_1()
+                                    .min_w(px(0.))
                                     .min_h(px(0.))
                                     .p_4()
                                     .overflow_y_scroll()
+                                    .overflow_x_scroll()
                                     .child(match active_tab {
                                         DeviceTab::Preview => match active_device {
                                             DeviceKind::K681 => gpui::div()
@@ -167,9 +172,17 @@ impl Render for RootView {
                                                 .child("Mouse support is deferred.")
                                                 .into_any_element(),
                                         },
-                                        DeviceTab::Mapping => gpui::div()
-                                            .child("Key/button mapping workspace (coming soon).")
-                                            .into_any_element(),
+                                        DeviceTab::Mapping => mapping_panel(
+                                            self.workspace.clone(),
+                                            scale,
+                                            MappingPanelState {
+                                                matrix: ws.matrix_body.clone(),
+                                                device: ws.matrix_device.clone(),
+                                                layer: ws.mapping_layer,
+                                                selected: ws.mapping_selected,
+                                            },
+                                        )
+                                        .into_any_element(),
                                         DeviceTab::Macros => gpui::div()
                                             .child("Advanced macros workspace (coming soon).")
                                             .into_any_element(),
@@ -446,6 +459,7 @@ impl Render for TabBar {
         let active_device = ws.active_device;
         gpui::div()
             .flex()
+            .flex_wrap()
             .gap_1()
             .px_3()
             .py_2()
@@ -519,6 +533,30 @@ impl Render for TabBar {
                                     });
                                 })
                                 .detach();
+                            if *tab == DeviceTab::Mapping
+                                && workspace.read(cx).matrix_body.is_none()
+                            {
+                                let workspace_bg = workspace.clone();
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        let msg = match k::k681::transport::read_all_matrix() {
+                                            Ok(matrix) => {
+                                                workspace_bg.update(cx, |ws, cx| {
+                                                    ws.matrix_device = Some(matrix.clone());
+                                                    ws.matrix_body = Some(matrix);
+                                                    cx.notify();
+                                                });
+                                                return;
+                                            }
+                                            Err(e) => format!("Error: {e}"),
+                                        };
+                                        workspace_bg.update(cx, |ws, cx| {
+                                            ws.status = msg;
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                            }
                         }
                     })
             }))
