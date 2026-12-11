@@ -44,7 +44,7 @@ impl std::error::Error for TransportError {}
 
 pub type Result<T> = std::result::Result<T, TransportError>;
 
-fn open() -> Result<hidapi::HidDevice> {
+fn open_device() -> Result<hidapi::HidDevice> {
     let api = HidApi::new().map_err(|e| TransportError::Hid(e.to_string()))?;
     let info = api
         .device_list()
@@ -60,7 +60,7 @@ fn open() -> Result<hidapi::HidDevice> {
     // The VID/PID is a generic OEM pairing shared by many keyboards.
     // Verify the K681 LED-block signature before any traffic so writes
     // aimed at a look-alike device are refused instead of corrupting it.
-    let report = exchange_on(
+    let report = feature_exchange_on(
         &dev,
         Command::Led,
         PARAM_NONE,
@@ -68,7 +68,7 @@ fn open() -> Result<hidapi::HidDevice> {
         PAGE_INDEX_FIRST,
         LED_BLOCK_LEN as u16,
     )?;
-    if !led_block_valid(body(&report, LED_BLOCK_LEN)?) {
+    if !led_block_valid(extract_body(&report, LED_BLOCK_LEN)?) {
         return Err(TransportError::NoDevice);
     }
     Ok(dev)
@@ -96,12 +96,18 @@ fn led_block_valid(body: &[u8]) -> bool {
 ///
 /// `cmd` names the write command; the read flag is applied here. The command
 /// byte is *not* the report id, even when both happen to be `0x06`.
-pub fn exchange(cmd: Command, param: u8, pages: u8, page: u8, plen: u16) -> Result<Vec<u8>> {
-    let dev = open()?;
-    exchange_on(&dev, cmd, param, pages, page, plen)
+pub fn feature_exchange(
+    cmd: Command,
+    param: u8,
+    pages: u8,
+    page: u8,
+    plen: u16,
+) -> Result<Vec<u8>> {
+    let dev = open_device()?;
+    feature_exchange_on(&dev, cmd, param, pages, page, plen)
 }
 
-fn exchange_on(
+fn feature_exchange_on(
     dev: &hidapi::HidDevice,
     cmd: Command,
     param: u8,
@@ -151,7 +157,7 @@ fn build_write_request(cmd: Command, param: u8, data: &[u8]) -> Vec<u8> {
 }
 
 fn write_command(cmd: Command, param: u8, data: &[u8]) -> Result<()> {
-    let dev = open()?;
+    let dev = open_device()?;
     let request = build_write_request(cmd, param, data);
 
     dev.send_feature_report(&request)
@@ -167,60 +173,48 @@ fn write_command(cmd: Command, param: u8, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn body(report: &[u8], len: usize) -> Result<&[u8]> {
+fn extract_body(report: &[u8], len: usize) -> Result<&[u8]> {
     report
         .get(HEADER_LEN..HEADER_LEN + len)
         .ok_or(TransportError::InvalidReport)
 }
 
+fn read_body(cmd: Command, param: u8, len: usize) -> Result<Vec<u8>> {
+    let report = feature_exchange(cmd, param, PAGE_COUNT_ONE, PAGE_INDEX_FIRST, len as u16)?;
+    Ok(extract_body(&report, len)?.to_vec())
+}
+
+fn write_body(cmd: Command, param: u8, data: &[u8], expected_len: usize) -> Result<()> {
+    if data.len() != expected_len {
+        return Err(TransportError::InvalidReport);
+    }
+    write_command(cmd, param, data)
+}
+
 pub fn read_matrix(layer: u8) -> Result<Vec<u8>> {
-    let report = exchange(
-        Command::Matrix,
-        layer,
-        PAGE_COUNT_ONE,
-        PAGE_INDEX_FIRST,
-        MATRIX_LEN as u16,
-    )?;
-    Ok(body(&report, MATRIX_LEN)?.to_vec())
+    read_body(Command::Matrix, layer, MATRIX_LEN)
 }
 
 pub fn read_led() -> Result<Vec<u8>> {
-    let report = exchange(
-        Command::Led,
-        PARAM_NONE,
-        PAGE_COUNT_ONE,
-        PAGE_INDEX_FIRST,
-        LED_BLOCK_LEN as u16,
-    )?;
-    Ok(body(&report, LED_BLOCK_LEN)?.to_vec())
+    read_body(Command::Led, PARAM_NONE, LED_BLOCK_LEN)
 }
 
 pub fn read_rgb() -> Result<Vec<u8>> {
-    let report = exchange(
-        Command::RgbTable,
-        PARAM_NONE,
-        PAGE_COUNT_ONE,
-        PAGE_INDEX_FIRST,
-        RGB_TABLE_LEN as u16,
-    )?;
-    Ok(body(&report, RGB_TABLE_LEN)?.to_vec())
+    read_body(Command::RgbTable, PARAM_NONE, RGB_TABLE_LEN)
 }
 
 /// Read the per-key color table (`0x86`). The body is three 128-byte
 /// color planes at offsets 0, 126 and 252.
 pub fn read_color_groups() -> Result<Vec<u8>> {
-    let report = exchange(
+    read_body(
         Command::ColorGroup,
         DEFAULT_COLOR_GROUP,
-        PAGE_COUNT_ONE,
-        PAGE_INDEX_FIRST,
-        COLOR_GROUP_BODY_LEN as u16,
-    )?;
-    Ok(body(&report, COLOR_GROUP_BODY_LEN)?.to_vec())
+        COLOR_GROUP_BODY_LEN,
+    )
 }
 
 pub fn is_connected() -> bool {
-    open().is_ok()
+    open_device().is_ok()
 }
 
 pub fn read_all_matrix() -> Result<Vec<u8>> {
@@ -232,17 +226,11 @@ pub fn read_all_matrix() -> Result<Vec<u8>> {
 }
 
 pub fn write_matrix(layer: u8, data: &[u8]) -> Result<()> {
-    if data.len() != MATRIX_LEN {
-        return Err(TransportError::InvalidReport);
-    }
-    write_command(Command::Matrix, layer, data)
+    write_body(Command::Matrix, layer, data, MATRIX_LEN)
 }
 
 pub fn write_led(data: &[u8]) -> Result<()> {
-    if data.len() != LED_BLOCK_LEN {
-        return Err(TransportError::InvalidReport);
-    }
-    write_command(Command::Led, PARAM_NONE, data)
+    write_body(Command::Led, PARAM_NONE, data, LED_BLOCK_LEN)
 }
 
 pub fn write_all_matrix(data: &[u8]) -> Result<()> {
@@ -365,27 +353,23 @@ pub const FACTORY_RGB: [u8; 512] = [
 ];
 
 pub fn write_rgb(data: &[u8]) -> Result<()> {
-    if data.len() != RGB_TABLE_LEN {
-        return Err(TransportError::InvalidReport);
-    }
-    write_command(Command::RgbTable, PARAM_NONE, data)
+    write_body(Command::RgbTable, PARAM_NONE, data, RGB_TABLE_LEN)
 }
 
 /// Write the per-key color table (`0x06`). The body is three 128-byte
 /// color planes at offsets 0, 126 and 252; only slots 0..=95 are used.
 pub fn write_color_groups(data: &[u8]) -> Result<()> {
-    if data.len() != COLOR_GROUP_BODY_LEN {
-        return Err(TransportError::InvalidReport);
-    }
-    write_command(Command::ColorGroup, DEFAULT_COLOR_GROUP, data)
+    write_body(
+        Command::ColorGroup,
+        DEFAULT_COLOR_GROUP,
+        data,
+        COLOR_GROUP_BODY_LEN,
+    )
 }
 
 /// Write one music color frame (`0x08`): one RGB triplet per key slot.
 pub fn write_music_frame(data: &[u8]) -> Result<()> {
-    if data.len() != MUSIC_FRAME_LEN {
-        return Err(TransportError::InvalidReport);
-    }
-    write_command(Command::ScreenParam, PARAM_NONE, data)
+    write_body(Command::ScreenParam, PARAM_NONE, data, MUSIC_FRAME_LEN)
 }
 
 /// Persistent-connection music frame writer for streaming.
@@ -400,7 +384,9 @@ pub struct MusicWriter {
 
 impl MusicWriter {
     pub fn open() -> Result<Self> {
-        Ok(Self { dev: open()? })
+        Ok(Self {
+            dev: open_device()?,
+        })
     }
 
     pub fn write_frame(&self, data: &[u8]) -> Result<()> {

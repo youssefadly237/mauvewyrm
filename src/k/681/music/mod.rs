@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 
 /// Lower band edges in Hz (23 bands).
-pub const BAND_EDGES_HZ: [u16; 23] = [
+pub const BAND_COUNT: usize = 23;
+
+pub const BAND_EDGES_HZ: [u16; BAND_COUNT] = [
     30, 60, 100, 160, 240, 300, 350, 400, 440, 500, 600, 800, 1000, 1500, 2000, 2600, 3000, 4000,
     6000, 8000, 10000, 14000, 16000,
 ];
@@ -23,13 +25,25 @@ pub const BAND_EDGES_HZ: [u16; 23] = [
 /// FFT size used for band analysis.
 pub const FFT_SIZE: usize = 2048;
 
+/// Highest gain slider position (16 positions, `0.5..=2.0`).
+pub const GAIN_MAX_INDEX: u8 = 15;
+/// Default gain slider position (`5` = 1.0x).
+pub const GAIN_DEFAULT_INDEX: u8 = 5;
+
+/// Smoothness slider range (`4` = least smoothing .. `12` = most).
+pub const SMOOTHNESS_MIN: u8 = 4;
+/// Smoothness slider maximum.
+pub const SMOOTHNESS_MAX: u8 = 12;
+/// Default smoothness slider position.
+pub const SMOOTHNESS_DEFAULT: u8 = 4;
+
 /// Band levels from one window of mono samples, `0..=100` per band,
 /// using the same approach as the built-in music analysis: rectangular FFT over
 /// int16-scale samples, per-band `int(20 * sqrt(power[bin] / 32767^2))`
 /// at the band-edge bin, then `* gain` (truncated) clamped to `100`.
 /// Bands above Nyquist read 0.
-pub fn band_levels(samples: &[f32], sample_rate: u32, gain: f32) -> [u16; 23] {
-    let mut levels = [0u16; 23];
+pub fn band_levels(samples: &[f32], sample_rate: u32, gain: f32) -> [u16; BAND_COUNT] {
+    let mut levels = [0u16; BAND_COUNT];
     if samples.is_empty() || sample_rate == 0 {
         return levels;
     }
@@ -59,10 +73,10 @@ pub fn band_levels(samples: &[f32], sample_rate: u32, gain: f32) -> [u16; 23] {
 /// Smoothness moving average over the most recent band frames: each band
 /// is the sum of the stored frames divided by `smoothness` (zero-padded
 /// at startup, so levels ramp up over the first `smoothness` frames).
-pub fn moving_average(frames: &[[u16; 23]], smoothness: u8) -> [u16; 23] {
+pub fn moving_average(frames: &[[u16; BAND_COUNT]], smoothness: u8) -> [u16; BAND_COUNT] {
     let window = smoothness.max(1) as u32;
-    let mut out = [0u16; 23];
-    for band in 0..23 {
+    let mut out = [0u16; BAND_COUNT];
+    for band in 0..BAND_COUNT {
         let sum: u32 = frames.iter().map(|f| f[band] as u32).sum();
         out[band] = (sum / window).min(100) as u16;
     }
@@ -357,7 +371,7 @@ impl AudioCapture {
     }
 
     /// Current 23 band levels at the given gain.
-    pub fn levels(&self, gain: f32) -> [u16; 23] {
+    pub fn levels(&self, gain: f32) -> [u16; BAND_COUNT] {
         band_levels(&self.snapshot(FFT_SIZE), self.sample_rate, gain)
     }
 }
@@ -427,11 +441,11 @@ mod tests {
 
     #[test]
     fn moving_average_zero_pads_at_startup() {
-        let one = [[100u16; 23]];
+        let one = [[100u16; BAND_COUNT]];
         assert_eq!(moving_average(&one, 4)[0], 25);
-        let two = [[100u16; 23], [0u16; 23]];
+        let two = [[100u16; BAND_COUNT], [0u16; BAND_COUNT]];
         assert_eq!(moving_average(&two, 4)[0], 25);
-        let four = [[100u16; 23]; 4];
+        let four = [[100u16; BAND_COUNT]; 4];
         assert_eq!(moving_average(&four, 4)[0], 100);
     }
 

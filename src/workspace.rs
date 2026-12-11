@@ -1,0 +1,355 @@
+//! Application state shared across the shell and panels.
+
+use crate::k;
+use crate::k::k681::planar::set_slot_color;
+use crate::m;
+
+/// Pause after the last LED-block edit before the debounced write flushes.
+pub(crate) const LED_WRITE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(350);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeviceKind {
+    K681,
+    M725,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeviceTab {
+    Preview,
+    Mapping,
+    Macros,
+    Rgb,
+    Effects,
+    Music,
+    Settings,
+}
+
+impl DeviceKind {
+    pub(crate) fn model_name(self) -> &'static str {
+        match self {
+            DeviceKind::K681 => k::k681::MODEL,
+            DeviceKind::M725 => m::m725::MODEL,
+        }
+    }
+
+    pub(crate) fn tabs(self) -> &'static [DeviceTab] {
+        match self {
+            DeviceKind::K681 => &[
+                DeviceTab::Preview,
+                DeviceTab::Mapping,
+                DeviceTab::Macros,
+                DeviceTab::Rgb,
+                DeviceTab::Effects,
+                DeviceTab::Music,
+                DeviceTab::Settings,
+            ],
+            DeviceKind::M725 => &[
+                DeviceTab::Preview,
+                DeviceTab::Mapping,
+                DeviceTab::Macros,
+                DeviceTab::Settings,
+            ],
+        }
+    }
+}
+
+impl DeviceTab {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            DeviceTab::Preview => "Preview",
+            DeviceTab::Mapping => "Mapping",
+            DeviceTab::Macros => "Macros",
+            DeviceTab::Rgb => "RGB",
+            DeviceTab::Effects => "Effects",
+            DeviceTab::Music => "Music",
+            DeviceTab::Settings => "Settings",
+        }
+    }
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Profile {
+    pub(crate) name: String,
+    pub(crate) device: String,
+    #[serde(default)]
+    pub(crate) led: Vec<u8>,
+    #[serde(default)]
+    pub(crate) matrix: Vec<u8>,
+    #[serde(default)]
+    pub(crate) rgb: Vec<u8>,
+}
+
+pub(crate) struct Workspace {
+    pub(crate) active_device: DeviceKind,
+    pub(crate) active_tab: DeviceTab,
+    pub(crate) sidebar_open: bool,
+    pub(crate) profiles: Vec<Profile>,
+    pub(crate) selected_profile: Option<usize>,
+    pub(crate) status: String,
+    pub(crate) music_mode: u8,
+    pub(crate) music_gain_index: u8,
+    pub(crate) music_smoothness: u8,
+    pub(crate) music_color: [u8; 3],
+    pub(crate) music_colorful: bool,
+    pub(crate) music_sink: Option<String>,
+    pub(crate) music_sink_open: bool,
+    pub(crate) music_sink_closed_at: Option<std::time::Instant>,
+    pub(crate) sink_toggle_bounds:
+        std::rc::Rc<std::cell::RefCell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    pub(crate) music_streamer: Option<k::k681::music::streamer::MusicStreamer>,
+    pub(crate) music_preview: Option<[u8; k::k681::protocol::MUSIC_FRAME_LEN]>,
+    pub(crate) music_levels: [u16; k::k681::music::BAND_COUNT],
+    pub(crate) rgb_body: Option<Vec<u8>>,
+    pub(crate) rgb_selected: Option<u8>,
+    pub(crate) rgb_edit: [u8; 3],
+    pub(crate) led_backup: Option<Vec<u8>>,
+    pub(crate) custom_active: bool,
+    pub(crate) rgb_dirty: [bool; 126],
+    /// Color body as last read from / written to the device, for
+    /// deciding whether a working-copy edit actually differs.
+    pub(crate) rgb_device_body: Option<Vec<u8>>,
+    pub(crate) led_block: Option<Vec<u8>>,
+    pub(crate) led_write_gen: u64,
+    pub(crate) device_name: Option<String>,
+    pub(crate) led_pending: bool,
+    pub(crate) led_last_edit: Option<std::time::Instant>,
+    pub(crate) fx_rgb_table: Option<Vec<u8>>,
+    pub(crate) window_handle: Option<gpui::AnyWindowHandle>,
+    pub(crate) window_visible: bool,
+    pub(crate) quit_requested: bool,
+}
+
+impl Workspace {
+    pub(crate) fn new() -> Self {
+        let profiles = Self::load_profiles();
+        let selected_profile = if profiles.is_empty() { None } else { Some(0) };
+        Self {
+            active_device: DeviceKind::K681,
+            active_tab: DeviceTab::Preview,
+            sidebar_open: true,
+            profiles,
+            selected_profile,
+            status: "Idle".to_string(),
+            music_mode: 0,
+            music_gain_index: k::k681::music::GAIN_DEFAULT_INDEX,
+            music_smoothness: k::k681::music::SMOOTHNESS_DEFAULT,
+            music_color: [0, 255, 0],
+            music_colorful: true,
+            music_sink: None,
+            music_sink_open: false,
+            music_sink_closed_at: None,
+            sink_toggle_bounds: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            music_streamer: None,
+            music_preview: None,
+            music_levels: [0; k::k681::music::BAND_COUNT],
+            rgb_body: None,
+            rgb_selected: None,
+            rgb_edit: [255, 0, 0],
+            led_backup: None,
+            custom_active: false,
+            rgb_dirty: [false; 126],
+            rgb_device_body: None,
+            led_block: None,
+            led_write_gen: 0,
+            device_name: None,
+            led_pending: false,
+            led_last_edit: None,
+            fx_rgb_table: None,
+            window_handle: None,
+            window_visible: true,
+            quit_requested: false,
+        }
+    }
+
+    fn profiles_path() -> std::path::PathBuf {
+        let base = std::env::var("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| {
+                let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+                std::path::PathBuf::from(home).join(".config")
+            });
+        base.join("mauvewyrm").join("profiles.json")
+    }
+
+    fn load_profiles() -> Vec<Profile> {
+        std::fs::read_to_string(Self::profiles_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| {
+                vec![Profile {
+                    name: "Default".to_string(),
+                    device: DeviceKind::K681.model_name().to_string(),
+                    led: Vec::new(),
+                    matrix: Vec::new(),
+                    rgb: Vec::new(),
+                }]
+            })
+    }
+
+    pub(crate) fn save_profiles(&self) {
+        let path = Self::profiles_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&self.profiles) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    fn music_config(&self) -> k::k681::music::streamer::StreamConfig {
+        k::k681::music::streamer::StreamConfig {
+            mode: self.music_mode,
+            base_color: self.music_color,
+            colorful: self.music_colorful,
+            gain_index: self.music_gain_index,
+            smoothness: self.music_smoothness,
+            sink: self.music_sink.clone(),
+        }
+    }
+
+    pub(crate) fn start_music(&mut self) {
+        if self.music_streamer.is_some() {
+            return;
+        }
+        match k::k681::music::streamer::MusicStreamer::start(self.music_config()) {
+            Ok(streamer) => {
+                self.music_streamer = Some(streamer);
+                self.status = "Music streaming".to_string();
+            }
+            Err(e) => {
+                self.status = format!("Music error: {e}");
+            }
+        }
+    }
+
+    pub(crate) fn stop_music(&mut self) {
+        if let Some(streamer) = self.music_streamer.take() {
+            streamer.stop();
+            self.music_preview = None;
+            self.music_levels = [0; k::k681::music::BAND_COUNT];
+            self.status = "Music stopped".to_string();
+        }
+    }
+
+    pub(crate) fn push_music_config(&self) {
+        if let Some(streamer) = &self.music_streamer {
+            streamer.update_config(self.music_config());
+        }
+    }
+
+    /// Store a device-read LED block as the working copy, refreshing
+    /// the derived Custom-active flag to match.
+    pub(crate) fn set_led_block(&mut self, block: Vec<u8>) {
+        self.custom_active = k::k681::protocol::led_effect_id(&block)
+            == Some(k::k681::protocol::LED_EFFECT_SELF_DEFINE);
+        self.led_block = Some(block);
+    }
+
+    /// Edit the current effect's parameters in the working LED block.
+    pub(crate) fn edit_led_params(&mut self, edit: impl Fn(&mut k::k681::protocol::LedParams)) {
+        let Some(block) = &mut self.led_block else {
+            return;
+        };
+        let Some(id) = k::k681::protocol::led_effect_id(block) else {
+            return;
+        };
+        if let Some(mut params) = k::k681::protocol::led_params(block, id) {
+            edit(&mut params);
+            k::k681::protocol::set_led_params(block, id, params);
+        }
+    }
+
+    /// Byte offset of the current effect's triplet 0 in the RGB table
+    /// (header record + one record per effect-list position).
+    pub(crate) fn effect_rgb_record_offset(&self) -> Option<usize> {
+        let id = self
+            .led_block
+            .as_deref()?
+            .get(k::k681::protocol::LED_EFFECT_ID_OFFSET)
+            .copied()?;
+        let position = k::k681::protocol::LED_EFFECTS
+            .iter()
+            .position(|e| e.id == id)?;
+        Some(k::k681::protocol::RGB_RECORD_LEN * (position + 1))
+    }
+
+    /// Edit one byte of the working LED block and schedule a
+    /// debounced write (flushed by the background poll loop).
+    pub(crate) fn edit_led_byte(&mut self, offset: usize, edit: impl Fn(u8) -> u8) {
+        if let Some(block) = &mut self.led_block
+            && block.len() > offset
+        {
+            let value = edit(block[offset]);
+            block[offset] = value;
+        }
+        self.led_pending = true;
+        self.led_last_edit = Some(std::time::Instant::now());
+    }
+
+    /// Set the RGB editor color, updating the working copy of the
+    /// device body immediately and marking the slot unsaved.
+    pub(crate) fn set_rgb_edit(&mut self, color: [u8; 3]) {
+        self.rgb_edit = color;
+        if let Some(slot) = self.rgb_selected {
+            let s = slot as usize;
+            let device_color = self.rgb_device_body.as_ref().and_then(|device| {
+                if device.len() >= 384 && s < 126 {
+                    Some([device[s], device[126 + s], device[252 + s]])
+                } else {
+                    None
+                }
+            });
+            if let Some(body) = &mut self.rgb_body {
+                set_slot_color(body, s, color);
+            }
+            // Dirty only when the edit actually differs from the device.
+            self.rgb_dirty[s] = device_color.is_some_and(|d| d != color);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_round_trips_through_json() {
+        let profile = Profile {
+            name: "Default".to_string(),
+            device: "K681".to_string(),
+            led: vec![0x5a, 0xa5],
+            matrix: vec![1, 2, 3],
+            rgb: vec![4, 5, 6],
+        };
+        let json = serde_json::to_string(&profile).unwrap();
+        let decoded: Profile = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.name, "Default");
+        assert_eq!(decoded.device, "K681");
+        assert_eq!(decoded.led, vec![0x5a, 0xa5]);
+        assert_eq!(decoded.matrix, vec![1, 2, 3]);
+        assert_eq!(decoded.rgb, vec![4, 5, 6]);
+    }
+    #[test]
+    fn dirty_only_when_edit_differs_from_device() {
+        let mut ws = super::Workspace::new();
+        let mut body = vec![0u8; 384];
+        body[5] = 10;
+        body[126 + 5] = 20;
+        body[252 + 5] = 30;
+        ws.rgb_body = Some(body.clone());
+        ws.rgb_device_body = Some(body);
+        ws.rgb_selected = Some(5);
+        ws.set_rgb_edit([10, 20, 30]);
+        assert!(!ws.rgb_dirty[5]);
+        ws.set_rgb_edit([10, 20, 31]);
+        assert!(ws.rgb_dirty[5]);
+        ws.set_rgb_edit([10, 20, 30]);
+        assert!(!ws.rgb_dirty[5]);
+    }
+    #[test]
+    fn device_tab_sets_are_distinct() {
+        assert!(DeviceKind::K681.tabs().contains(&DeviceTab::Rgb));
+        assert!(!DeviceKind::M725.tabs().contains(&DeviceTab::Rgb));
+        assert!(DeviceKind::K681.tabs().contains(&DeviceTab::Music));
+        assert!(!DeviceKind::M725.tabs().contains(&DeviceTab::Music));
+    }
+}

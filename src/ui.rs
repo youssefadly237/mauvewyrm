@@ -33,6 +33,32 @@ pub fn section_label(text: &str) -> impl IntoElement {
         .child(text.to_string())
 }
 
+pub fn device_dot(connected: bool, size: f32) -> impl IntoElement {
+    gpui::div()
+        .w(px(size))
+        .h(px(size))
+        .rounded_full()
+        .bg(if connected {
+            theme::COLOR_LEVEL_LOW
+        } else {
+            theme::COLOR_BORDER_RAISED
+        })
+}
+
+/// Run a button apply callback, then push any running music stream a
+/// fresh config and notify.
+fn apply_and_push_music_config(
+    workspace: &Entity<Workspace>,
+    cx: &mut gpui::App,
+    apply: &dyn Fn(&mut Workspace),
+) {
+    workspace.update(cx, |ws, cx| {
+        apply(ws);
+        ws.push_music_config();
+        cx.notify();
+    });
+}
+
 /// Toggle/push button. `apply` runs on click, then any running music
 /// stream picks up the workspace's current music settings.
 pub fn button(
@@ -54,11 +80,7 @@ pub fn button(
         .on_click({
             let workspace = workspace.clone();
             move |_event, _window, cx| {
-                workspace.update(cx, |ws, cx| {
-                    apply(ws);
-                    ws.push_music_config();
-                    cx.notify();
-                });
+                apply_and_push_music_config(&workspace, cx, &apply);
             }
         })
 }
@@ -89,12 +111,33 @@ pub fn dropdown_button(
         .on_click({
             let workspace = workspace.clone();
             move |_event, _window, cx| {
-                workspace.update(cx, |ws, cx| {
-                    apply(ws);
-                    ws.push_music_config();
-                    cx.notify();
-                });
+                apply_and_push_music_config(&workspace, cx, &apply);
             }
+        })
+}
+
+/// Small square stepper button (up/down glyph) with a custom click
+/// handler, for steppers that need window access (debounced writes).
+pub fn step_button(
+    id: String,
+    glyph: &str,
+    on_click: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    gpui::div()
+        .id(SharedString::from(id))
+        .w(px(theme::STEPPER_BUTTON_WIDTH))
+        .h(px(theme::STEPPER_BUTTON_HEIGHT))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .cursor_pointer()
+        .bg(theme::button_bg(false))
+        .text_color(theme::button_text(false))
+        .text_xs()
+        .child(glyph.to_string())
+        .on_click(move |_event, window, cx| {
+            on_click(window, cx);
         })
 }
 
@@ -278,8 +321,6 @@ impl gpui::RenderOnce for NumericInput {
     }
 }
 
-/// Numeric value with up/down buttons. The value box and the button
-/// column have the same total height so the row stays compact.
 /// Parameters for [`numeric_stepper`].
 pub struct NumericStepperParams<'a> {
     pub id: &'a str,
@@ -292,6 +333,8 @@ pub struct NumericStepperParams<'a> {
     pub inc: StepApply,
 }
 
+/// Numeric value with up/down buttons. The value box and the button
+/// column have the same total height so the row stays compact.
 pub fn numeric_stepper(params: NumericStepperParams) -> impl IntoElement {
     let NumericStepperParams {
         id,
@@ -308,31 +351,12 @@ pub fn numeric_stepper(params: NumericStepperParams) -> impl IntoElement {
         glyph: &'static str,
         apply: StepApply,
         workspace: &Entity<Workspace>,
-        button_height: f32,
     ) -> impl IntoElement {
         let workspace = workspace.clone();
-        gpui::div()
-            .id(SharedString::from(button_id))
-            .w(px(28.))
-            .h(px(button_height))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_sm()
-            .cursor_pointer()
-            .bg(theme::button_bg(false))
-            .text_color(theme::button_text(false))
-            .text_xs()
-            .child(glyph)
-            .on_click(move |_event, _window, cx| {
-                workspace.update(cx, |ws, cx| {
-                    apply(ws);
-                    ws.push_music_config();
-                    cx.notify();
-                });
-            })
+        step_button(button_id, glyph, move |_window, cx| {
+            apply_and_push_music_config(&workspace, cx, &*apply);
+        })
     }
-    let button_height = (theme::NUMERIC_ROW_HEIGHT - 4.0) / 2.0;
     let mut row = gpui::div().flex().items_center().gap_2().child(
         gpui::div()
             .w(px(label_width))
@@ -396,19 +420,7 @@ pub fn numeric_stepper(params: NumericStepperParams) -> impl IntoElement {
             .flex()
             .flex_col()
             .gap_1()
-            .child(small_button(
-                format!("{id}-inc"),
-                "▲",
-                inc,
-                &workspace,
-                button_height,
-            ))
-            .child(small_button(
-                format!("{id}-dec"),
-                "▼",
-                dec,
-                &workspace,
-                button_height,
-            )),
+            .child(small_button(format!("{id}-inc"), "▲", inc, &workspace))
+            .child(small_button(format!("{id}-dec"), "▼", dec, &workspace)),
     )
 }

@@ -1,0 +1,614 @@
+//! Window shell: root view, sidebar, and tab bar.
+
+use crate::k;
+use crate::k::k681::planar::planar_to_interleaved;
+use crate::k::k681::ui::effects::{EffectsPanelState, effects_panel};
+use crate::k::k681::ui::music::{MusicPanelState, music_panel};
+use crate::k::k681::ui::preview::KeyboardPreview;
+use crate::k::k681::ui::rgb::{RgbPanelState, rgb_panel};
+use crate::k::k681::ui::settings::{SettingsPanelState, profiles_group, settings_panel};
+use crate::m;
+use crate::theme;
+use crate::ui;
+use crate::workspace::{DeviceKind, DeviceTab, Profile, Workspace};
+use gpui::prelude::*;
+use gpui::{Context, Entity, IntoElement, Render, SharedString, Styled, Window, px};
+
+pub(crate) struct RootView {
+    pub(crate) workspace: Entity<Workspace>,
+    pub(crate) sidebar: Entity<Sidebar>,
+    pub(crate) tabbar: Entity<TabBar>,
+}
+
+impl RootView {
+    pub(crate) fn with_workspace(workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
+        let sidebar = cx.new(|cx| {
+            let sub = cx.observe(&workspace, |_, _, cx| cx.notify());
+            sub.detach();
+            Sidebar {
+                workspace: workspace.clone(),
+            }
+        });
+        let tabbar = cx.new(|cx| {
+            let sub = cx.observe(&workspace, |_, _, cx| cx.notify());
+            sub.detach();
+            TabBar {
+                workspace: workspace.clone(),
+            }
+        });
+        let sub = cx.observe(&workspace, |_, _, cx| cx.notify());
+        sub.detach();
+        Self {
+            workspace,
+            sidebar,
+            tabbar,
+        }
+    }
+}
+
+impl Render for RootView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ws = self.workspace.read(cx);
+        let sidebar_open = ws.sidebar_open;
+        let active_device = ws.active_device;
+        let active_tab = ws.active_tab;
+        let status = ws.status.clone();
+        let diagnostic_text = match &ws.led_block {
+            Some(block) => hex_dump(block),
+            None => status.clone(),
+        };
+        let diagnostic_lines: Vec<String> = diagnostic_text
+            .lines()
+            .map(|line| {
+                if line.is_empty() {
+                    " ".to_string()
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect();
+        let music_state = MusicPanelState {
+            mode: ws.music_mode,
+            gain_index: ws.music_gain_index,
+            smoothness: ws.music_smoothness,
+            color: ws.music_color,
+            colorful: ws.music_colorful,
+            sink: ws.music_sink.clone(),
+            sink_open: ws.music_sink_open,
+            sink_toggle_bounds: ws.sink_toggle_bounds.clone(),
+            running: ws.music_streamer.as_ref().is_some_and(|s| s.is_running()),
+            levels: ws.music_levels,
+        };
+        let preview_colors: Vec<u8> = if let Some(frame) = ws.music_preview {
+            frame.to_vec()
+        } else if let Some(body) = &ws.rgb_body {
+            planar_to_interleaved(body)
+        } else {
+            Vec::new()
+        };
+
+        let available_w_raw: f32 = window.bounds().size.width.into();
+        let mut available_w = available_w_raw;
+        if sidebar_open {
+            available_w -= theme::SIDEBAR_WIDTH;
+        }
+        let available_w = (available_w - 48.0).max(320.0);
+        let scale = (available_w / k::k681::layout::CANVAS_W).clamp(0.55, 2.2);
+
+        gpui::div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme::COLOR_BG)
+            .text_color(theme::COLOR_TEXT)
+            .child(
+                gpui::div()
+                    .h(px(theme::HEADER_HEIGHT))
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .bg(theme::COLOR_BG_HEADER)
+                    .border_b_1()
+                    .border_color(theme::COLOR_BORDER)
+                    .child(
+                        gpui::div()
+                            .id(SharedString::from("hamburger"))
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(theme::COLOR_BG_RAISED)
+                            .cursor_pointer()
+                            .child("☰")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspace.update(cx, |ws, cx| {
+                                    ws.sidebar_open = !ws.sidebar_open;
+                                    cx.notify();
+                                });
+                            })),
+                    )
+                    .child(gpui::div().text_xl().child("Mauvewyrm")),
+            )
+            .child(
+                gpui::div()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(if sidebar_open {
+                        self.sidebar.clone().into_any_element()
+                    } else {
+                        gpui::div().w(px(0.)).into_any_element()
+                    })
+                    .child(
+                        gpui::div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .min_h(px(0.))
+                            .child(self.tabbar.clone())
+                            .child(
+                                gpui::div()
+                                    .id(SharedString::from("main-scroll"))
+                                    .flex_1()
+                                    .min_h(px(0.))
+                                    .p_4()
+                                    .overflow_y_scroll()
+                                    .child(match active_tab {
+                                        DeviceTab::Preview => match active_device {
+                                            DeviceKind::K681 => gpui::div()
+                                                .flex()
+                                                .justify_center()
+                                                .child(KeyboardPreview {
+                                                    scale,
+                                                    colors: preview_colors.clone(),
+                                                })
+                                                .into_any_element(),
+                                            DeviceKind::M725 => gpui::div()
+                                                .child("Mouse support is deferred.")
+                                                .into_any_element(),
+                                        },
+                                        DeviceTab::Mapping => gpui::div()
+                                            .child("Key/button mapping workspace (coming soon).")
+                                            .into_any_element(),
+                                        DeviceTab::Macros => gpui::div()
+                                            .child("Advanced macros workspace (coming soon).")
+                                            .into_any_element(),
+                                        DeviceTab::Rgb => rgb_panel(
+                                            self.workspace.clone(),
+                                            scale,
+                                            RgbPanelState {
+                                                body: ws.rgb_body.clone(),
+                                                selected: ws.rgb_selected,
+                                                edit: ws.rgb_edit,
+                                                dirty: ws.rgb_dirty,
+                                            },
+                                        )
+                                        .into_any_element(),
+                                        DeviceTab::Effects => effects_panel(
+                                            self.workspace.clone(),
+                                            EffectsPanelState {
+                                                block: ws.led_block.clone(),
+                                                rgb_table: ws.fx_rgb_table.clone(),
+                                            },
+                                        )
+                                        .into_any_element(),
+                                        DeviceTab::Music => {
+                                            music_panel(self.workspace.clone(), music_state)
+                                                .into_any_element()
+                                        }
+                                        DeviceTab::Settings => gpui::div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_3()
+                                            .child(
+                                                gpui::div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .child(gpui::div().text_xl().child("Settings"))
+                                                    .child(
+                                                        gpui::div()
+                                                            .text_sm()
+                                                            .text_color(theme::COLOR_TEXT_MUTED)
+                                                            .child("Device status and hardware settings."),
+                                                    ),
+                                            )
+                                            .child(settings_panel(
+                                                self.workspace.clone(),
+                                                SettingsPanelState {
+                                                    block: ws.led_block.clone(),
+                                                    device_name: ws.device_name.clone(),
+                                                },
+                                            ))
+                                            .child(profiles_group(self.workspace.clone()))
+                                            .child(
+                                                gpui::div()
+                                                    .text_sm()
+                                                    .text_color(theme::COLOR_TEXT_MUTED)
+                                                    .child("Raw LED block"),
+                                            )
+                                            .child(
+                                                gpui::div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        gpui::div()
+                                                            .flex_1()
+                                                            .bg(theme::COLOR_BG_INSET)
+                                                            .border_1()
+                                                            .border_color(theme::COLOR_BORDER)
+                                                            .rounded_sm()
+                                                            .px_2()
+                                                            .py_1()
+                                                            .font_family("monospace")
+                                                            .text_color(theme::COLOR_TEXT_DIM)
+                                                            .child(
+                                                            gpui::div()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .text_xs()
+                                                                .children(
+                                                                    diagnostic_lines
+                                                                        .into_iter()
+                                                                        .map(|line| {
+                                                                            gpui::div()
+                                                                                .child(line)
+                                                                        }),
+                                                                ),
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        gpui::div()
+                                                            .id(SharedString::from("copy-status"))
+                                                            .px_2()
+                                                            .py_1()
+                                                            .rounded_sm()
+                                                            .bg(theme::COLOR_BG_RAISED)
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .child("Copy")
+                                                            .on_click({
+                                                                let value = diagnostic_text.clone();
+                                                                move |_e, _w, cx| {
+                                                                    cx.write_to_clipboard(
+                                                                    gpui::ClipboardItem::new_string(
+                                                                        value.clone(),
+                                                                    ),
+                                                                );
+                                                                }
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(factory_reset_button(self.workspace.clone()))
+                                            .into_any_element(),
+                                    }),
+                            ),
+                    ),
+            )
+    }
+}
+
+pub(crate) struct Sidebar {
+    workspace: Entity<Workspace>,
+}
+
+impl Render for Sidebar {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ws = self.workspace.read(cx);
+        let active_device = ws.active_device;
+        let selected_profile = ws.selected_profile;
+        let device_profiles: Vec<(usize, Profile)> = ws
+            .profiles
+            .iter()
+            .cloned()
+            .enumerate()
+            .filter(|(_, p)| p.device == ws.active_device.model_name())
+            .collect();
+
+        let profile_rows =
+            gpui::div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(device_profiles.into_iter().map(|(i, p)| {
+                    let is_selected = selected_profile == Some(i);
+                    let base = gpui::div()
+                        .id(SharedString::from(format!("profile-{i}")))
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .child(p.name.clone())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let index = i;
+                            this.workspace.update(cx, |ws, cx| {
+                                ws.selected_profile = Some(index);
+                                cx.notify();
+                            });
+                        }));
+                    if is_selected {
+                        base.bg(theme::COLOR_BG_ACTIVE)
+                            .text_color(theme::COLOR_TEXT_ACTIVE)
+                    } else {
+                        base.bg(theme::COLOR_BG_RAISED_ALT)
+                            .text_color(theme::COLOR_TEXT_FAINT)
+                    }
+                }));
+
+        gpui::div()
+            .w(px(theme::SIDEBAR_WIDTH))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .bg(theme::COLOR_BG_SIDEBAR)
+            .border_r_1()
+            .border_color(theme::COLOR_BORDER)
+            .child(
+                gpui::div()
+                    .text_sm()
+                    .text_color(theme::COLOR_TEXT_MUTED)
+                    .child("Devices"),
+            )
+            .child(
+                gpui::div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(device_row(
+                        DeviceKind::K681,
+                        active_device,
+                        ws.device_name.is_some(),
+                        self.workspace.clone(),
+                    ))
+                    .child(device_row(
+                        DeviceKind::M725,
+                        active_device,
+                        false,
+                        self.workspace.clone(),
+                    )),
+            )
+            .child(
+                gpui::div()
+                    .text_sm()
+                    .text_color(theme::COLOR_TEXT_MUTED)
+                    .child("Profiles"),
+            )
+            .child(profile_rows.into_any_element())
+            .child(
+                gpui::div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        gpui::div()
+                            .id(SharedString::from("new-profile"))
+                            .px_3()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(theme::COLOR_BG_RAISED)
+                            .cursor_pointer()
+                            .child("+ New")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspace.update(cx, |ws, cx| {
+                                    let device = ws.active_device.model_name().to_string();
+                                    ws.profiles.push(Profile {
+                                        name: "New profile".to_string(),
+                                        device,
+                                        led: Vec::new(),
+                                        matrix: Vec::new(),
+                                        rgb: Vec::new(),
+                                    });
+                                    ws.selected_profile = Some(ws.profiles.len() - 1);
+                                    ws.save_profiles();
+                                    cx.notify();
+                                });
+                            })),
+                    )
+                    .child(
+                        gpui::div()
+                            .id(SharedString::from("delete-profile"))
+                            .px_3()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(theme::COLOR_BG_RAISED)
+                            .cursor_pointer()
+                            .child("Delete")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspace.update(cx, |ws, cx| {
+                                    if let Some(idx) = ws.selected_profile
+                                        && idx < ws.profiles.len()
+                                    {
+                                        ws.profiles.remove(idx);
+                                        ws.selected_profile = if ws.profiles.is_empty() {
+                                            None
+                                        } else {
+                                            Some(idx.saturating_sub(1))
+                                        };
+                                        ws.save_profiles();
+                                        cx.notify();
+                                    }
+                                });
+                            })),
+                    ),
+            )
+    }
+}
+
+pub(crate) struct TabBar {
+    workspace: Entity<Workspace>,
+}
+
+impl Render for TabBar {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ws = self.workspace.read(cx);
+        let active_tab = ws.active_tab;
+        let active_device = ws.active_device;
+        gpui::div()
+            .flex()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .bg(theme::COLOR_BG_TABBAR)
+            .border_b_1()
+            .border_color(theme::COLOR_BORDER)
+            .children(active_device.tabs().iter().map(|tab| {
+                let active = active_tab == *tab;
+                let workspace = self.workspace.clone();
+                let label = tab.label();
+                gpui::div()
+                    .id(SharedString::from(format!("tab-{label}")))
+                    .px_3()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(if active {
+                        theme::COLOR_BG_ACTIVE
+                    } else {
+                        theme::COLOR_BG_RAISED
+                    })
+                    .child(label)
+                    .on_click(move |_event, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            ws.active_tab = *tab;
+                            cx.notify();
+                        });
+                        if (*tab == DeviceTab::Effects || *tab == DeviceTab::Settings)
+                            && workspace.read(cx).led_block.is_none()
+                        {
+                            let workspace_bg = workspace.clone();
+                            window
+                                .spawn(cx, async move |cx| {
+                                    let msg = match k::k681::transport::read_led() {
+                                        Ok(block) => {
+                                            let rgb_table = k::k681::transport::read_rgb().ok();
+                                            workspace_bg.update(cx, |ws, cx| {
+                                                ws.fx_rgb_table = rgb_table;
+                                                ws.set_led_block(block);
+                                                ws.status = "Read LED block".to_string();
+                                                cx.notify();
+                                            });
+                                            return;
+                                        }
+                                        Err(e) => format!("Error: {e}"),
+                                    };
+                                    workspace_bg.update(cx, |ws, cx| {
+                                        ws.status = msg;
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                        }
+                    })
+            }))
+    }
+}
+
+fn device_row(
+    device: DeviceKind,
+    active: DeviceKind,
+    detected: bool,
+    workspace: Entity<Workspace>,
+) -> impl IntoElement {
+    let label = match device {
+        DeviceKind::K681 => k::k681::MODEL,
+        DeviceKind::M725 => m::m725::MODEL,
+    };
+    let id = match device {
+        DeviceKind::K681 => "device-k681",
+        DeviceKind::M725 => "device-m725",
+    };
+    gpui::div()
+        .id(SharedString::from(id))
+        .px_3()
+        .py_2()
+        .rounded_sm()
+        .cursor_pointer()
+        .bg(if active == device {
+            theme::COLOR_BG_ACTIVE
+        } else {
+            theme::COLOR_BG_RAISED_ALT
+        })
+        .child(
+            gpui::div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(label)
+                .child(gpui::div().flex_1())
+                .child(ui::device_dot(detected, 8.0)),
+        )
+        .on_click({
+            let workspace = workspace.clone();
+            move |_event, _window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.active_device = device;
+                    ws.active_tab = DeviceTab::Preview;
+                    cx.notify();
+                });
+            }
+        })
+}
+
+fn hex_dump(data: &[u8]) -> String {
+    data.chunks(16)
+        .enumerate()
+        .map(|(i, chunk)| {
+            format!(
+                "{:04x}: {}",
+                i * 16,
+                chunk
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn factory_reset_button(workspace: Entity<Workspace>) -> impl IntoElement {
+    gpui::div()
+        .id(SharedString::from("factory-reset"))
+        .px_3()
+        .py_1()
+        .rounded_sm()
+        .bg(theme::COLOR_BG_DANGER)
+        .cursor_pointer()
+        .child("Factory reset device")
+        .on_click({
+            let workspace = workspace.clone();
+            move |_event, window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.status = "Factory resetting...".to_string();
+                    cx.notify();
+                });
+                let workspace_bg = workspace.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        let msg = match k::k681::transport::reset_to_factory() {
+                            Ok(()) => "Factory reset complete".to_string(),
+                            Err(e) => format!("Reset error: {e}"),
+                        };
+                        workspace_bg.update(cx, |ws, cx| {
+                            ws.status = msg;
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+            }
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_dump_formats_offset_lines() {
+        assert_eq!(hex_dump(&[0x5a, 0xa5, 0x10]), "0000: 5a a5 10");
+        let block = vec![0u8; 128];
+        assert_eq!(hex_dump(&block).lines().count(), 8);
+    }
+}

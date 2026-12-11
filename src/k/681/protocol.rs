@@ -399,6 +399,13 @@ pub fn led_effect_info(effect_id: u8) -> Option<&'static LedEffectInfo> {
     LED_EFFECTS.iter().find(|e| e.id == effect_id)
 }
 
+/// Per-effect parameter ranges.
+pub const LED_BRIGHTNESS_MAX: u8 = 4;
+/// Speed range (`0..=4`).
+pub const LED_SPEED_MAX: u8 = 4;
+/// Color index range (`0..=7`).
+pub const LED_COLOR_MAX: u8 = 7;
+
 /// Per-effect parameters: brightness `0..=4`, speed `0..=4`, color `0..=7`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LedParams {

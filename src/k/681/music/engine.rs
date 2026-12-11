@@ -7,13 +7,14 @@
 //! Unknown indices fall back to streams.
 
 use super::layouts::{AUDIOBAR_LINES, FLOWER_GROUPS, HAPPY_LINES, ROW_GROUPS};
+use super::{GAIN_MAX_INDEX, SMOOTHNESS_DEFAULT, SMOOTHNESS_MAX, SMOOTHNESS_MIN};
 use crate::k::k681::layout::KEYS;
 use crate::k::k681::protocol::MUSIC_FRAME_LEN;
 use std::collections::VecDeque;
 
 /// Gain slider position to multiplier (16 positions, `0.5..=2.0`).
 pub fn gain_value(index: u8) -> f32 {
-    0.5 + 0.1 * index.min(15) as f32
+    0.5 + 0.1 * index.min(GAIN_MAX_INDEX) as f32
 }
 
 /// Display names for modes `0..=10` (original names in trailing comments).
@@ -30,11 +31,6 @@ pub const MODE_NAMES: [&str; 11] = [
     "Sine wave",      // "Raining like silk - regular"
     "Chase",          // no named counterpart
 ];
-
-/// Smoothness slider range (`4` = least smoothing .. `12` = most).
-pub const SMOOTHNESS_MIN: u8 = 4;
-pub const SMOOTHNESS_MAX: u8 = 12;
-pub const SMOOTHNESS_DEFAULT: u8 = 4;
 
 /// Lit-key count and partial fraction for a level and group size.
 /// Returns `(full_keys, partial)`: `full_keys` keys at full color, and
@@ -53,7 +49,7 @@ fn lit_count(level: u16, total: usize) -> (usize, f32) {
     }
 }
 
-fn scale_color(color: [u8; 3], scale: f32) -> [u8; 3] {
+fn scale_color_by_factor(color: [u8; 3], scale: f32) -> [u8; 3] {
     // Truncating per-channel scale.
     color.map(|c| (c as f32 * scale).clamp(0.0, 255.0) as u8)
 }
@@ -230,7 +226,7 @@ impl MusicEngine {
             if i < full {
                 Self::put(frame, slot as usize, self.key_color(slot as usize));
             } else if i == full && partial > 0.0 {
-                let c = scale_color(self.key_color(slot as usize), partial);
+                let c = scale_color_by_factor(self.key_color(slot as usize), partial);
                 Self::put(frame, slot as usize, c);
             }
         }
@@ -247,7 +243,7 @@ impl MusicEngine {
                 }
             } else if gi == full && partial > 0.0 {
                 for &slot in *sub {
-                    let c = scale_color(self.key_color(slot as usize), partial);
+                    let c = scale_color_by_factor(self.key_color(slot as usize), partial);
                     Self::put(frame, slot as usize, c);
                 }
             }
@@ -302,7 +298,7 @@ impl MusicEngine {
                 if i < full {
                     Self::put(frame, slot as usize, self.key_color(slot as usize));
                 } else if i == full && partial > 0.0 {
-                    let c = scale_color(self.key_color(slot as usize), partial);
+                    let c = scale_color_by_factor(self.key_color(slot as usize), partial);
                     Self::put(frame, slot as usize, c);
                 }
             }
@@ -325,7 +321,7 @@ impl MusicEngine {
                 if idx < full {
                     Self::put(frame, slot as usize, self.key_color(slot as usize));
                 } else if idx == full && partial > 0.0 {
-                    let c = scale_color(self.key_color(slot as usize), partial);
+                    let c = scale_color_by_factor(self.key_color(slot as usize), partial);
                     Self::put(frame, slot as usize, c);
                 }
                 idx += 1;
@@ -347,9 +343,9 @@ impl MusicEngine {
                 self.single_level = level;
                 self.single_color = level_color(level, self.base_color, true);
             }
-            scale_trunc(self.single_color, self.single_level)
+            scale_color_by_level(self.single_color, self.single_level)
         } else {
-            scale_trunc(self.base_color, level)
+            scale_color_by_level(self.base_color, level)
         };
         for slot in 0..126 {
             Self::put(frame, slot, color);
@@ -426,7 +422,7 @@ impl MusicEngine {
                     } else {
                         0.2
                     };
-                    let c = scale_color(bloom.color, ring);
+                    let c = scale_color_by_factor(bloom.color, ring);
                     Self::add_put(frame, key.slot as usize, c);
                 }
             }
@@ -667,7 +663,7 @@ impl MusicEngine {
 }
 
 /// Truncating per-channel color scale by `level / 100`.
-fn scale_trunc(color: [u8; 3], level: u16) -> [u8; 3] {
+fn scale_color_by_level(color: [u8; 3], level: u16) -> [u8; 3] {
     color.map(|c| ((c as u16 * level.min(100)) / 100) as u8)
 }
 

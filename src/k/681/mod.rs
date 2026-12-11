@@ -2,7 +2,9 @@
 
 pub mod layout;
 pub mod music;
+pub mod planar;
 pub mod protocol;
 pub mod transport;
+pub mod ui;
 
 pub const MODEL: &str = "K681";

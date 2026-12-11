@@ -93,6 +93,21 @@ pub const LEVEL_METER_HEIGHT: f32 = 26.0;
 pub const NUMERIC_VALUE_WIDTH: f32 = 96.0;
 /// Numeric up/down control row height (value box and button column match).
 pub const NUMERIC_ROW_HEIGHT: f32 = 36.0;
+/// Small stepper button width.
+pub const STEPPER_BUTTON_WIDTH: f32 = 28.0;
+/// Small stepper button height (two buttons fill the numeric row).
+pub const STEPPER_BUTTON_HEIGHT: f32 = (NUMERIC_ROW_HEIGHT - 4.0) / 2.0;
+
+/// Named preset colors offered by the color panels.
+pub const COLOR_PRESETS: [(&str, [u8; 3]); 7] = [
+    ("Red", [255, 0, 0]),
+    ("Green", [0, 255, 0]),
+    ("Blue", [0, 0, 255]),
+    ("Yellow", [255, 255, 0]),
+    ("Magenta", [255, 0, 255]),
+    ("Cyan", [0, 255, 255]),
+    ("White", [255, 255, 255]),
+];
 
 /// Background for a toggle button in the given state.
 pub fn button_bg(active: bool) -> Rgba {

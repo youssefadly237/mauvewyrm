@@ -5,9 +5,9 @@
 //! while running; stopping simply ends the stream and the device resumes
 //! its stored effect.
 
-use super::AudioCapture;
 use super::engine::{MusicEngine, gain_value};
 use super::moving_average;
+use super::{AudioCapture, BAND_COUNT, GAIN_DEFAULT_INDEX, SMOOTHNESS_DEFAULT};
 use crate::k::k681::protocol::MUSIC_FRAME_LEN;
 use crate::k::k681::transport;
 use std::collections::VecDeque;
@@ -41,8 +41,8 @@ impl Default for StreamConfig {
             mode: 0,
             base_color: [0, 255, 0],
             colorful: true,
-            gain_index: 5,
-            smoothness: 4,
+            gain_index: GAIN_DEFAULT_INDEX,
+            smoothness: SMOOTHNESS_DEFAULT,
             sink: None,
         }
     }
@@ -51,7 +51,7 @@ impl Default for StreamConfig {
 struct Shared {
     error: Mutex<Option<String>>,
     latest_frame: Mutex<[u8; MUSIC_FRAME_LEN]>,
-    latest_bands: Mutex<[u16; 23]>,
+    latest_bands: Mutex<[u16; BAND_COUNT]>,
     /// Live settings; the streamer thread re-reads this every frame so
     /// mode/gain/smoothness/color changes apply without restarting.
     config: Mutex<StreamConfig>,
@@ -72,7 +72,7 @@ impl MusicStreamer {
         let shared = Arc::new(Shared {
             error: Mutex::new(None),
             latest_frame: Mutex::new([0u8; MUSIC_FRAME_LEN]),
-            latest_bands: Mutex::new([0u16; 23]),
+            latest_bands: Mutex::new([0u16; BAND_COUNT]),
             config: Mutex::new(config.clone()),
         });
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
@@ -85,7 +85,7 @@ impl MusicStreamer {
                 initial.colorful,
                 initial.smoothness,
             );
-            let mut frame_history: VecDeque<[u16; 23]> = VecDeque::new();
+            let mut frame_history: VecDeque<[u16; BAND_COUNT]> = VecDeque::new();
             loop {
                 // Apply live settings (mode/gain/smoothness/color).
                 let live = thread_shared.config.lock().unwrap().clone();
@@ -101,7 +101,7 @@ impl MusicStreamer {
                 while frame_history.len() > window {
                     frame_history.pop_back();
                 }
-                let history: Vec<[u16; 23]> = frame_history.iter().copied().collect();
+                let history: Vec<[u16; BAND_COUNT]> = frame_history.iter().copied().collect();
                 let bands = moving_average(&history, live.smoothness);
                 *thread_shared.latest_bands.lock().unwrap() = bands;
                 let frame = engine.frame(&bands);
@@ -136,7 +136,7 @@ impl MusicStreamer {
     }
 
     /// Most recent band levels computed by the streamer (for metering).
-    pub fn latest_bands(&self) -> [u16; 23] {
+    pub fn latest_bands(&self) -> [u16; BAND_COUNT] {
         *self.shared.latest_bands.lock().unwrap()
     }
 
