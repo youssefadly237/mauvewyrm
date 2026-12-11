@@ -248,49 +248,50 @@ impl Render for RootView {
                                                 gpui::div()
                                                     .text_sm()
                                                     .text_color(theme::COLOR_TEXT_MUTED)
-                                                    .child("Raw LED block"),
+                                                    .child("Raw settings block"),
                                             )
                                             .child(
                                                 gpui::div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_2()
+                                                    .relative()
+                                                    .bg(theme::COLOR_BG_INSET)
+                                                    .border_1()
+                                                    .border_color(theme::COLOR_BORDER)
+                                                    .rounded_sm()
+                                                    .pl_2()
+                                                    .pr_10()
+                                                    .py_1()
+                                                    .font_family("monospace")
+                                                    .text_color(theme::COLOR_TEXT_DIM)
                                                     .child(
                                                         gpui::div()
-                                                            .flex_1()
-                                                            .bg(theme::COLOR_BG_INSET)
-                                                            .border_1()
-                                                            .border_color(theme::COLOR_BORDER)
-                                                            .rounded_sm()
-                                                            .px_2()
-                                                            .py_1()
-                                                            .font_family("monospace")
-                                                            .text_color(theme::COLOR_TEXT_DIM)
-                                                            .child(
-                                                            gpui::div()
-                                                                .flex()
-                                                                .flex_col()
-                                                                .text_xs()
-                                                                .children(
-                                                                    diagnostic_lines
-                                                                        .into_iter()
-                                                                        .map(|line| {
-                                                                            gpui::div()
-                                                                                .child(line)
-                                                                        }),
-                                                                ),
-                                                        ),
+                                                            .flex()
+                                                            .flex_col()
+                                                            .text_xs()
+                                                            .children(
+                                                                diagnostic_lines
+                                                                    .into_iter()
+                                                                    .map(|line| {
+                                                                        gpui::div()
+                                                                            .child(line)
+                                                                    }),
+                                                            ),
                                                     )
                                                     .child(
                                                         gpui::div()
                                                             .id(SharedString::from("copy-status"))
+                                                            .absolute()
+                                                            .top_1()
+                                                            .right_1()
                                                             .px_2()
                                                             .py_1()
                                                             .rounded_sm()
                                                             .bg(theme::COLOR_BG_RAISED)
                                                             .cursor_pointer()
-                                                            .text_xs()
-                                                            .child("Copy")
+                                                            .child(ui::icon(
+                                                                ui::ICON_COPY,
+                                                                13.0,
+                                                                theme::COLOR_TEXT,
+                                                            ))
                                                             .on_click({
                                                                 let value = diagnostic_text.clone();
                                                                 move |_e, _w, cx| {

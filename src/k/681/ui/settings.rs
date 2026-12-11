@@ -252,6 +252,29 @@ pub(crate) fn settings_panel(
     } else {
         format!("{}s", sleep_code as u16 * 30)
     };
+    let tap_label = if sensitivity == 0 {
+        "Tap sensitivity off (0-127)".to_string()
+    } else {
+        format!(
+            "Tap sensitivity \u{2248}{:.2}s (0-127)",
+            sensitivity as f32 * 0.02
+        )
+    };
+    let sleep_secs = sleep_code as u16 * 30;
+    let sleep_label = if sleep_code == 0 {
+        "Sleep after off (0-40)".to_string()
+    } else if sleep_secs < 60 {
+        format!("Sleep after {sleep_secs}s (0-40)")
+    } else if sleep_secs.is_multiple_of(60) {
+        format!("Sleep after {}min (0-40)", sleep_secs / 60)
+    } else {
+        format!(
+            "Sleep after {}m{}s (0-40)",
+            sleep_secs / 60,
+            sleep_secs % 60
+        )
+    };
+
     let hardware_content = gpui::div()
         .flex()
         .flex_col()
@@ -265,10 +288,10 @@ pub(crate) fn settings_panel(
                 .gap_3()
                 .child(ui::numeric_stepper(ui::NumericStepperParams {
                     id: "set-sensitivity",
-                    label: "Tap sensitivity",
+                    label: &tap_label,
                     value: sensitivity_value,
                     workspace: workspace.clone(),
-                    label_width: theme::LABEL_WIDTH,
+                    label_width: 210.0,
                     input: Some((
                         sensitivity,
                         127,
@@ -304,16 +327,24 @@ pub(crate) fn settings_panel(
         )
         .child(
             gpui::div()
+                .text_sm()
+                .text_color(theme::COLOR_TEXT_MUTED)
+                .child(
+                    "Tap mode: keys assigned in the tap layer fire on a quick tap; holding past the threshold fires the normal key instead.",
+                ),
+        )
+        .child(
+            gpui::div()
                 .flex()
                 .items_center()
                 .flex_wrap()
                 .gap_3()
                 .child(ui::numeric_stepper(ui::NumericStepperParams {
                     id: "set-sleep",
-                    label: "Sleep after",
+                    label: &sleep_label,
                     value: sleep_value,
                     workspace: workspace.clone(),
-                    label_width: theme::LABEL_WIDTH,
+                    label_width: 210.0,
                     input: Some((
                         sleep_code,
                         40,
