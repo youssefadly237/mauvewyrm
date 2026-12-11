@@ -1,6 +1,6 @@
 //! Keyboard preview grid rendering.
 
-use crate::k::k681::keymap::{KeyEntry, LAYER_NAMES, entry_label};
+use crate::k::k681::keymap::LAYER_NAMES;
 use crate::k::k681::layout::{CANVAS_H, CANVAS_W, KEYS, KNOB};
 use crate::k::k681::protocol::MUSIC_FRAME_LEN;
 use crate::k::k681::transport;
@@ -48,8 +48,8 @@ pub(crate) struct GridOptions<'a> {
     pub dirty: Option<&'a [bool; 126]>,
     /// Per-slot per-layer remapped flags for dot indicators.
     pub layer_dots: Option<&'a [[bool; 4]]>,
-    /// Per-slot entries across the four layers, for hover text.
-    pub hover_entries: Option<&'a [[KeyEntry; 4]]>,
+    /// Per-slot per-layer labels across the four layers, for hover text.
+    pub hover_entries: Option<&'a [std::rc::Rc<[String; 4]>]>,
     pub click: Option<GridClick>,
 }
 
@@ -201,12 +201,12 @@ pub(crate) fn keyboard_grid(
         if let Some(entries) = hover_entries
             && let Some(slot_entries) = entries.get(slot)
         {
-            let slot_entries = *slot_entries;
+            let slot_entries = slot_entries.clone();
             let slot_label = key_label_for_slot(key.slot);
             key_div = key_div.tooltip(move |_window, cx| {
                 let mut lines = vec![slot_label.clone()];
                 for (idx, name) in LAYER_NAMES.iter().enumerate() {
-                    lines.push(format!("{name}: {}", entry_label(&slot_entries[idx])));
+                    lines.push(format!("{name}: {}", slot_entries[idx]));
                 }
                 let lines = lines.clone();
                 cx.new(|_| GridTooltip { lines }).into()

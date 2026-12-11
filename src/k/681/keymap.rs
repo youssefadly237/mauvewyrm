@@ -333,9 +333,12 @@ pub fn modifier_entry(mask: u8) -> KeyEntry {
     [0x00, mask, 0x00, 0x00]
 }
 
-/// Macro reference entry: `[03, kind, id, 00]`.
-pub fn macro_entry(kind: u8, id: u8) -> KeyEntry {
-    [0x03, kind, id, 0x00]
+/// Macro reference entry: `[03, loop_subaction, loop_count, buffer_index]`.
+/// Subaction 1 = fixed count (byte 2 = count), 2 = until any key,
+/// 4 = until key released. Count 0 under subaction 1 loops indefinitely
+/// in firmware (decrement-wrap quirk); clamp cycle counts to 1..=255.
+pub fn macro_entry(subaction: u8, count: u8, id: u8) -> KeyEntry {
+    [0x03, subaction, count, id]
 }
 
 /// FN-layer assignment entry: `[0D, variant, 00, 00]`.
@@ -365,8 +368,8 @@ pub enum KeyAction {
     Mouse(KeyEntry),
     /// Media action by HID consumer usage (type `0x02`).
     Media(u16),
-    /// Macro reference (type `0x03`).
-    Macro { kind: u8, id: u8 },
+    /// Macro reference (type `0x03`): loop subaction, loop count, buffer index.
+    Macro { kind: u8, count: u8, id: u8 },
     /// System/modified action entry (types `0x05`..`0x10`).
     Command(KeyEntry),
     /// FN-layer assignment (type `0x0D`).
@@ -386,7 +389,7 @@ pub fn decode_entry(entry: &KeyEntry) -> KeyAction {
         },
         [0x01, ..] => KeyAction::Mouse(*entry),
         [0x02, _, hi, lo] => KeyAction::Media(u16::from_be_bytes([hi, lo])),
-        [0x03, kind, id, _] => KeyAction::Macro { kind, id },
+        [0x03, kind, count, id] => KeyAction::Macro { kind, count, id },
         [0x0d, variant, _, _] => KeyAction::FnKey(variant),
         [0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0e | 0x10, ..] => KeyAction::Command(*entry),
         _ => KeyAction::Raw(*entry),
@@ -496,12 +499,22 @@ pub fn entry_label(entry: &KeyEntry) -> String {
                     "Tilt left"
                 };
                 format!("{name} ×{steps}")
+            } else if let Some(a) = MOUSE_ACTIONS.iter().find(|a| &a.entry == entry) {
+                a.name.to_string()
+            } else if entry[0] == 0x01 && (1..=5).contains(&entry[1]) {
+                let name = ["", "Left", "Right", "Middle", "Back", "Forward"][entry[1] as usize];
+                let clicks = if entry[3] != 0 || entry[2] <= 1 {
+                    1
+                } else {
+                    entry[2] as u16 + 1
+                };
+                if clicks > 1 {
+                    format!("{name} click ×{clicks}")
+                } else {
+                    format!("{name} click")
+                }
             } else {
-                MOUSE_ACTIONS
-                    .iter()
-                    .find(|a| &a.entry == entry)
-                    .map(|a| a.name.to_string())
-                    .unwrap_or_else(|| "Mouse action".to_string())
+                "Mouse action".to_string()
             }
         }
         KeyAction::Media(usage) => MEDIA_ACTIONS
@@ -514,7 +527,12 @@ pub fn entry_label(entry: &KeyEntry) -> String {
             .find(|a| &a.entry == entry)
             .map(|a| a.name.to_string())
             .unwrap_or_else(|| "Command".to_string()),
-        KeyAction::Macro { kind, id } => format!("Macro {id} (kind {kind})"),
+        KeyAction::Macro { kind, count, id } => match kind {
+            1 => format!("Macro {id} ×{count}"),
+            2 => format!("Macro {id} (until any key)"),
+            4 => format!("Macro {id} (until released)"),
+            _ => format!("Macro {id} (kind {kind})"),
+        },
         KeyAction::FnKey(0) => "FN1 layer key".to_string(),
         KeyAction::FnKey(1) => "FN2 layer key".to_string(),
         KeyAction::FnKey(v) => format!("Layer key variant {v}"),
@@ -641,8 +659,12 @@ mod tests {
         );
         assert_eq!(decode_entry(&EMPTY_ENTRY), KeyAction::Empty);
         assert_eq!(
-            decode_entry(&macro_entry(1, 7)),
-            KeyAction::Macro { kind: 1, id: 7 }
+            decode_entry(&macro_entry(1, 8, 7)),
+            KeyAction::Macro {
+                kind: 1,
+                count: 8,
+                id: 7
+            }
         );
         assert_eq!(
             decode_entry(&[0x02, 0x00, 0x00, 0xcd]),

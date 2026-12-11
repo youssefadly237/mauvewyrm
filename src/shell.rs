@@ -181,6 +181,9 @@ impl Render for RootView {
                                                 device: ws.matrix_device.clone(),
                                                 layer: ws.mapping_layer,
                                                 selected: ws.mapping_selected,
+                                                macro_names: ws.macros.as_ref().map(|macros| {
+                                                    macros.iter().map(|m| m.name.clone()).collect()
+                                                }),
                                             },
                                         )
                                         .into_any_element(),

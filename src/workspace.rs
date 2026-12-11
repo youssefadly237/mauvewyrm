@@ -309,6 +309,25 @@ impl Workspace {
         }
     }
 
+    /// After macro `idx` is removed from the list, drop working-copy
+    /// assignments to it and shift higher buffer indices down by one.
+    pub(crate) fn remap_after_macro_delete(&mut self, idx: usize) {
+        for layer in 0..k::k681::protocol::MATRIX_LAYER_COUNT {
+            for slot in 0..k::k681::protocol::MATRIX_SLOTS as u8 {
+                if let Some(mut e) = self.matrix_entry(layer, slot)
+                    && e[0] == 0x03
+                {
+                    if e[3] as usize == idx {
+                        self.set_matrix_entry(layer, slot, k::k681::keymap::EMPTY_ENTRY);
+                    } else if e[3] as usize > idx {
+                        e[3] -= 1;
+                        self.set_matrix_entry(layer, slot, e);
+                    }
+                }
+            }
+        }
+    }
+
     /// Assign an FN-layer key (variant 0 = FN1, 1 = FN2) in layers 0-2.
     pub(crate) fn set_fn_assignment(&mut self, slot: u8, variant: u8) {
         for layer in 0..=2 {
@@ -420,6 +439,21 @@ mod tests {
         assert_eq!(ws.matrix_entry(2, 65), Some([0x0d, 0x01, 0x00, 0x00]));
         assert_eq!(ws.matrix_entry(3, 65), Some([0x00, 0x00, 0x00, 0x00]));
         assert_eq!(ws.dirty_matrix_layers(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn macro_delete_remaps_assignments() {
+        let mut ws = Workspace::new();
+        ws.matrix_body = Some(vec![0u8; 2048]);
+        ws.set_matrix_entry(0, 60, [0x03, 1, 8, 0]);
+        ws.set_matrix_entry(0, 61, [0x03, 2, 0, 2]);
+        ws.set_matrix_entry(1, 60, [0x03, 4, 0, 1]);
+        ws.set_matrix_entry(2, 62, [0x00, 0x00, 0x00, 0x07]);
+        ws.remap_after_macro_delete(1);
+        assert_eq!(ws.matrix_entry(0, 60), Some([0x03, 1, 8, 0]));
+        assert_eq!(ws.matrix_entry(0, 61), Some([0x03, 2, 0, 1]));
+        assert_eq!(ws.matrix_entry(1, 60), Some(k::k681::keymap::EMPTY_ENTRY));
+        assert_eq!(ws.matrix_entry(2, 62), Some([0x00, 0x00, 0x00, 0x07]));
     }
 
     #[test]

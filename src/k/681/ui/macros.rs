@@ -107,6 +107,44 @@ fn event_keycaps(event: &MacroEvent) -> Vec<(String, Option<char>)> {
     }
 }
 
+/// Read the macro blob from the device and store it in the workspace.
+pub(crate) fn spawn_read_macros(
+    workspace: Entity<Workspace>,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) {
+    workspace.update(cx, |ws, cx| {
+        ws.status = "Reading macros...".to_string();
+        cx.notify();
+    });
+    let workspace_bg = workspace.clone();
+    window
+        .spawn(cx, async move |cx| {
+            let msg = match k::k681::transport::read_macro_blob() {
+                Ok(blob) => match k::k681::macros::decode_blob(&blob) {
+                    Ok(defs) => {
+                        let count = defs.len();
+                        workspace_bg.update(cx, |ws, cx| {
+                            ws.macro_device_blob = Some(blob);
+                            ws.macro_selected = if count > 0 { Some(0) } else { None };
+                            ws.macros = Some(defs);
+                            ws.status = format!("Read {count} macros");
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    Err(e) => format!("Error: {e}"),
+                },
+                Err(e) => format!("Error: {e}"),
+            };
+            workspace_bg.update(cx, |ws, cx| {
+                ws.status = msg;
+                cx.notify();
+            });
+        })
+        .detach();
+}
+
 pub(crate) fn macros_panel(
     workspace: Entity<Workspace>,
     state: MacrosPanelState,
@@ -136,36 +174,7 @@ pub(crate) fn macros_panel(
     let read_button = button("macro-read", "Read device macros", false).on_click({
         let workspace = workspace.clone();
         move |_event, window, cx| {
-            workspace.update(cx, |ws, cx| {
-                ws.status = "Reading macros...".to_string();
-                cx.notify();
-            });
-            let workspace_bg = workspace.clone();
-            window
-                .spawn(cx, async move |cx| {
-                    let msg = match k::k681::transport::read_macro_blob() {
-                        Ok(blob) => match k::k681::macros::decode_blob(&blob) {
-                            Ok(defs) => {
-                                let count = defs.len();
-                                workspace_bg.update(cx, |ws, cx| {
-                                    ws.macro_device_blob = Some(blob);
-                                    ws.macro_selected = if count > 0 { Some(0) } else { None };
-                                    ws.macros = Some(defs);
-                                    ws.status = format!("Read {count} macros");
-                                    cx.notify();
-                                });
-                                return;
-                            }
-                            Err(e) => format!("Error: {e}"),
-                        },
-                        Err(e) => format!("Error: {e}"),
-                    };
-                    workspace_bg.update(cx, |ws, cx| {
-                        ws.status = msg;
-                        cx.notify();
-                    });
-                })
-                .detach();
+            spawn_read_macros(workspace.clone(), window, cx);
         }
     });
 
@@ -251,15 +260,21 @@ pub(crate) fn macros_panel(
         false,
         workspace.clone(),
         |ws| {
-            let Some(macros) = &mut ws.macros else { return };
             let Some(idx) = ws.macro_selected else { return };
-            if idx < macros.len() {
-                macros.remove(idx);
+            let removed = match &mut ws.macros {
+                Some(macros) if idx < macros.len() => {
+                    macros.remove(idx);
+                    true
+                }
+                _ => false,
+            };
+            if removed {
+                ws.remap_after_macro_delete(idx);
+                ws.status = "Deleted macro; assignments remapped".to_string();
             }
-            ws.macro_selected = if macros.is_empty() {
-                None
-            } else {
-                Some(idx.min(macros.len() - 1))
+            ws.macro_selected = match &ws.macros {
+                Some(macros) if !macros.is_empty() => Some(idx.min(macros.len() - 1)),
+                _ => None,
             };
         },
     );

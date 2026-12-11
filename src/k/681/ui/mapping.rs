@@ -6,7 +6,7 @@ use crate::k;
 use crate::k::k681::keymap::{
     Action, COMMAND_ACTIONS, EMPTY_ENTRY, KeyAction, KeyEntry, LAYER_NAMES, MEDIA_ACTIONS,
     MODIFIERS, MOUSE_ACTIONS, decode_entry, entry_label, fn_entry, key_entry, key_groups,
-    modifier_entry,
+    macro_entry, modifier_entry,
 };
 use crate::k::k681::layout::key_for_slot;
 use crate::k::k681::ui::preview::{GridClick, GridOptions, LAYER_DOT_COLORS, keyboard_grid};
@@ -16,11 +16,30 @@ use crate::workspace::Workspace;
 use gpui::prelude::*;
 use gpui::{Entity, IntoElement, SharedString, Styled, px};
 
+/// Entry label with macro names resolved when the list is loaded.
+fn display_label(
+    entry: &crate::k::k681::keymap::KeyEntry,
+    macro_names: Option<&[String]>,
+) -> String {
+    if let KeyAction::Macro { kind, count, id } = decode_entry(entry)
+        && let Some(name) = macro_names.and_then(|m| m.get(id as usize))
+    {
+        return match kind {
+            1 => format!("{name} ×{count}"),
+            2 => format!("{name} (until any key)"),
+            4 => format!("{name} (until released)"),
+            _ => format!("{name} (kind {kind})"),
+        };
+    }
+    entry_label(entry)
+}
+
 pub(crate) struct MappingPanelState {
     pub(crate) matrix: Option<Vec<u8>>,
     pub(crate) device: Option<Vec<u8>>,
     pub(crate) layer: u8,
     pub(crate) selected: Option<u8>,
+    pub(crate) macro_names: Option<Vec<String>>,
 }
 
 /// Scroll (wheel up/down) and tilt entries carry a repeat count in
@@ -391,7 +410,7 @@ pub(crate) fn mapping_panel(
         .unwrap_or_else(|| "none".to_string());
     let current_label = current
         .as_ref()
-        .map(entry_label)
+        .map(|e| display_label(e, state.macro_names.as_deref()))
         .unwrap_or_else(|| "none".to_string());
     let current_mods = match current {
         Some(e) => match decode_entry(&e) {
@@ -553,21 +572,175 @@ pub(crate) fn mapping_panel(
             ),
         ));
 
-        let macro_text = match current {
+        let current_macro = match current {
             Some(e) => match decode_entry(&e) {
-                KeyAction::Macro { kind, id } => format!("Macro {id} (kind {kind})"),
-                _ => "Assign macros from the Macros tab.".to_string(),
+                KeyAction::Macro { kind, count, id } => Some((kind, count, id)),
+                _ => None,
             },
-            None => "Assign macros from the Macros tab.".to_string(),
+            None => None,
         };
-        editor = editor.child(ui::group_icon(
-            ui::ICON_LIST,
-            "Macro",
-            gpui::div()
-                .text_sm()
-                .text_color(theme::COLOR_TEXT_MUTED)
-                .child(macro_text),
-        ));
+        let mut macro_content = gpui::div().flex().flex_col().gap_2();
+        match &state.macro_names {
+            None => {
+                let workspace_b = workspace.clone();
+                macro_content = macro_content
+                    .child(
+                        gpui::div()
+                            .text_sm()
+                            .text_color(theme::COLOR_TEXT_MUTED)
+                            .child("No macros read yet."),
+                    )
+                    .child(
+                        gpui::div()
+                            .id(SharedString::from("map-macro-read"))
+                            .px_3()
+                            .py_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(theme::button_bg(false))
+                            .border_1()
+                            .border_color(theme::COLOR_BORDER_RAISED)
+                            .text_color(theme::button_text(false))
+                            .child("Read macros")
+                            .on_click(move |_event, window, cx| {
+                                super::macros::spawn_read_macros(workspace_b.clone(), window, cx);
+                            }),
+                    );
+            }
+            Some(names) if names.is_empty() => {
+                macro_content = macro_content.child(
+                    gpui::div()
+                        .text_sm()
+                        .text_color(theme::COLOR_TEXT_MUTED)
+                        .child("No macros stored. Create one in the Macros tab."),
+                );
+            }
+            Some(names) => {
+                let mut macro_row = gpui::div().flex().flex_wrap().gap_1();
+                for (idx, name) in names.iter().enumerate() {
+                    let active = current_macro.is_some_and(|(_, _, id)| id as usize == idx);
+                    let workspace_b = workspace.clone();
+                    macro_row = macro_row.child(ui::button_icon(
+                        format!("map-macro-{idx}"),
+                        name,
+                        Some(ui::ICON_LIST),
+                        active,
+                        workspace_b,
+                        move |ws| {
+                            let is_current = matches!(
+                                ws.matrix_entry(layer_b, s),
+                                Some(e) if matches!(decode_entry(&e), KeyAction::Macro { id, .. } if id as usize == idx)
+                            );
+                            if is_current {
+                                ws.set_matrix_entry(layer_b, s, EMPTY_ENTRY);
+                            } else {
+                                ws.set_matrix_entry(layer_b, s, macro_entry(1, 1, idx as u8));
+                            }
+                        },
+                    ));
+                }
+                macro_content = macro_content.child(macro_row);
+            }
+        }
+        if let Some((kind, count, id)) = current_macro {
+            let label = state
+                .macro_names
+                .as_ref()
+                .and_then(|names| names.get(id as usize))
+                .map(|name| format!("Macro: {name}"))
+                .unwrap_or_else(|| format!("Macro {id} (not in list)"));
+            macro_content = macro_content.child(
+                gpui::div()
+                    .text_sm()
+                    .text_color(theme::COLOR_TEXT_MUTED)
+                    .child(label),
+            );
+            let cycles = if kind == 1 { count } else { 1 };
+            let loop_row = gpui::div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(ui::button(
+                    "map-macro-cycle".to_string(),
+                    "Cycle times".to_string(),
+                    kind == 1,
+                    workspace.clone(),
+                    move |ws| {
+                        if let Some(e) = ws.matrix_entry(layer_b, s)
+                            && matches!(decode_entry(&e), KeyAction::Macro { id: mid, .. } if mid == id)
+                        {
+                            ws.set_matrix_entry(layer_b, s, macro_entry(1, cycles, id));
+                        }
+                    },
+                ))
+                .child(ui::numeric_stepper(ui::NumericStepperParams {
+                    id: "map-macro-cycles",
+                    label: "",
+                    value: format!("{cycles}"),
+                    workspace: workspace.clone(),
+                    label_width: 0.0,
+                    input: None,
+                    dec: std::rc::Rc::new(move |ws: &mut Workspace| {
+                        if let Some(e) = ws.matrix_entry(layer_b, s)
+                            && matches!(decode_entry(&e), KeyAction::Macro { id: mid, .. } if mid == id)
+                        {
+                            let cur = match decode_entry(&e) {
+                                KeyAction::Macro { kind: 1, count, .. } => count,
+                                _ => 1,
+                            };
+                            ws.set_matrix_entry(
+                                layer_b,
+                                s,
+                                macro_entry(1, cur.saturating_sub(1).max(1), id),
+                            );
+                        }
+                    }) as ui::StepApply,
+                    inc: std::rc::Rc::new(move |ws: &mut Workspace| {
+                        if let Some(e) = ws.matrix_entry(layer_b, s)
+                            && matches!(decode_entry(&e), KeyAction::Macro { id: mid, .. } if mid == id)
+                        {
+                            let cur = match decode_entry(&e) {
+                                KeyAction::Macro { kind: 1, count, .. } => count,
+                                _ => 1,
+                            };
+                            ws.set_matrix_entry(
+                                layer_b,
+                                s,
+                                macro_entry(1, cur.saturating_add(1), id),
+                            );
+                        }
+                    }) as ui::StepApply,
+                }))
+                .child(ui::button(
+                    "map-macro-until-any".to_string(),
+                    "Until any key".to_string(),
+                    kind == 2,
+                    workspace.clone(),
+                    move |ws| {
+                        if let Some(e) = ws.matrix_entry(layer_b, s)
+                            && matches!(decode_entry(&e), KeyAction::Macro { id: mid, .. } if mid == id)
+                        {
+                            ws.set_matrix_entry(layer_b, s, macro_entry(2, 0, id));
+                        }
+                    },
+                ))
+                .child(ui::button(
+                    "map-macro-until-rel".to_string(),
+                    "Until released".to_string(),
+                    kind == 4,
+                    workspace.clone(),
+                    move |ws| {
+                        if let Some(e) = ws.matrix_entry(layer_b, s)
+                            && matches!(decode_entry(&e), KeyAction::Macro { id: mid, .. } if mid == id)
+                        {
+                            ws.set_matrix_entry(layer_b, s, macro_entry(4, 0, id));
+                        }
+                    },
+                ));
+            macro_content = macro_content.child(loop_row);
+        }
+        editor = editor.child(ui::group_icon(ui::ICON_LIST, "Macro", macro_content));
 
         let factory_entry = factory_entry(layer_b, s);
         let layer0_entry = ws_layer0_entry(&state, s);
@@ -624,18 +797,22 @@ pub(crate) fn mapping_panel(
         );
     }
 
-    // Per-slot entries across layers, formatted into hover text on demand.
-    let mut hover_entries = [[EMPTY_ENTRY; 4]; 96];
-    if let Some(m) = &state.matrix {
-        for (slot_idx, entries) in hover_entries.iter_mut().enumerate() {
-            for (layer_idx, entry) in entries.iter_mut().enumerate() {
-                let off = layer_idx * k::k681::protocol::MATRIX_LEN + slot_idx * 4;
-                if let Some(bytes) = m.get(off..off + 4) {
-                    *entry = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    // Per-slot labels across layers for hover text (macro names resolved).
+    let hover_entries: Vec<std::rc::Rc<[String; 4]>> = (0..96)
+        .map(|slot_idx| {
+            let mut labels = [String::new(), String::new(), String::new(), String::new()];
+            if let Some(m) = &state.matrix {
+                for (layer_idx, label) in labels.iter_mut().enumerate() {
+                    let off = layer_idx * k::k681::protocol::MATRIX_LEN + slot_idx * 4;
+                    if let Some(bytes) = m.get(off..off + 4) {
+                        let e = [bytes[0], bytes[1], bytes[2], bytes[3]];
+                        *label = display_label(&e, state.macro_names.as_deref());
+                    }
                 }
             }
-        }
-    }
+            std::rc::Rc::new(labels)
+        })
+        .collect();
 
     gpui::div()
         .flex()
