@@ -6,6 +6,13 @@ use crate::m;
 
 /// Pause after the last LED-block edit before the debounced write flushes.
 pub(crate) const LED_WRITE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(350);
+
+pub(crate) struct DebouncedWrites {
+    pub(crate) led_block: Option<Vec<u8>>,
+    pub(crate) fx_table: Option<Vec<u8>>,
+    pub(crate) led_before: Option<Vec<u8>>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeviceKind {
     K681,
@@ -129,9 +136,9 @@ pub(crate) struct Workspace {
     /// deciding whether a working-copy edit actually differs.
     pub(crate) rgb_device_body: Option<Vec<u8>>,
     pub(crate) led_block: Option<Vec<u8>>,
-    pub(crate) led_write_gen: u64,
     pub(crate) device_name: Option<String>,
     pub(crate) led_pending: bool,
+    pub(crate) fx_rgb_pending: bool,
     pub(crate) led_last_edit: Option<std::time::Instant>,
     pub(crate) fx_rgb_table: Option<Vec<u8>>,
     pub(crate) matrix_body: Option<Vec<u8>>,
@@ -183,7 +190,7 @@ impl Workspace {
             rgb_dirty: [false; 126],
             rgb_device_body: None,
             led_block: None,
-            led_write_gen: 0,
+            fx_rgb_pending: false,
             device_name: None,
             led_pending: false,
             matrix_body: None,
@@ -351,6 +358,14 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn fail(&mut self, error: impl std::fmt::Display) {
+        self.status = format!("Error: {error}");
+    }
+
+    pub(crate) fn fail_with(&mut self, context: &str, error: impl std::fmt::Display) {
+        self.status = format!("{context}: {error}");
+    }
+
     pub(crate) fn start_music(&mut self) {
         if self.music_streamer.is_some() {
             return;
@@ -361,7 +376,7 @@ impl Workspace {
                 self.status = "Music streaming".to_string();
             }
             Err(e) => {
-                self.status = format!("Music error: {e}");
+                self.fail_with("Music error", e);
             }
         }
     }
@@ -373,6 +388,54 @@ impl Workspace {
             self.music_levels = [0; k::k681::music::BAND_COUNT];
             self.status = "Music stopped".to_string();
         }
+    }
+
+    pub(crate) fn schedule_led_write(&mut self) {
+        self.led_pending = true;
+        self.led_last_edit = Some(std::time::Instant::now());
+    }
+
+    pub(crate) fn schedule_fx_rgb_write(&mut self) {
+        self.fx_rgb_pending = true;
+        self.led_last_edit = Some(std::time::Instant::now());
+    }
+
+    pub(crate) fn take_debounced_writes(&mut self) -> Option<DebouncedWrites> {
+        if !(self.led_pending || self.fx_rgb_pending) {
+            return None;
+        }
+        if !self
+            .led_last_edit
+            .is_some_and(|t| t.elapsed() >= LED_WRITE_DEBOUNCE)
+        {
+            return None;
+        }
+        let led_pending = self.led_pending;
+        let fx_pending = self.fx_rgb_pending;
+        self.led_pending = false;
+        self.fx_rgb_pending = false;
+        let mut writes = DebouncedWrites {
+            led_block: None,
+            fx_table: None,
+            led_before: None,
+        };
+        if fx_pending {
+            writes.fx_table = self.fx_rgb_table.clone();
+            if let Some(mut block) = self.led_block.clone()
+                && let Some(id) = k::k681::protocol::led_effect_id(&block)
+                && let Some(mut params) = k::k681::protocol::led_params(&block, id)
+                && params.color != 0
+            {
+                params.color = 0;
+                k::k681::protocol::set_led_params(&mut block, id, params);
+                writes.led_before = self.led_block.clone();
+                writes.led_block = Some(block);
+            }
+        }
+        if writes.led_block.is_none() && led_pending {
+            writes.led_block = self.led_block.clone();
+        }
+        (writes.fx_table.is_some() || writes.led_block.is_some()).then_some(writes)
     }
 
     pub(crate) fn push_music_config(&self) {
@@ -496,8 +559,7 @@ impl Workspace {
             let value = edit(block[offset]);
             block[offset] = value;
         }
-        self.led_pending = true;
-        self.led_last_edit = Some(std::time::Instant::now());
+        self.schedule_led_write();
     }
 
     /// Set the RGB editor color, updating the working copy of the

@@ -8,7 +8,7 @@ use crate::k::k681::protocol::{
 use crate::k::k681::transport;
 use crate::theme;
 use crate::ui;
-use crate::workspace::{LED_WRITE_DEBOUNCE, Workspace};
+use crate::workspace::Workspace;
 use gpui::prelude::*;
 use gpui::{Entity, IntoElement, SharedString, Styled, Window, px};
 
@@ -75,12 +75,12 @@ pub(crate) fn effects_panel(
                         Ok(custom_body) => {
                             workspace_bg.update(cx, |ws, cx| {
                                 ws.set_led_block(block);
+                                ws.led_pending = false;
                                 if let Some(body) = custom_body {
                                     ws.rgb_device_body = Some(body.clone());
                                     ws.rgb_body = Some(body);
                                     ws.rgb_dirty = [false; 126];
                                 }
-                                ws.led_write_gen += 1;
                                 ws.status = match &label {
                                     Some(label) => format!("Effect applied: {label}"),
                                     None => "Effect applied".to_string(),
@@ -126,7 +126,7 @@ pub(crate) fn effects_panel(
                                 Ok(block) => block,
                                 Err(e) => {
                                     workspace.update(cx, |ws, cx| {
-                                        ws.status = format!("Error: {e}");
+                                        ws.fail(e);
                                         cx.notify();
                                     });
                                     return;
@@ -181,11 +181,7 @@ pub(crate) fn effects_panel(
                       workspace: Entity<Workspace>,
                       field: u8,
                       delta: i16| {
-            ui::step_button(button_id, glyph, move |window, cx| {
-                let generation = workspace.update(cx, |ws, _cx| {
-                    ws.led_write_gen += 1;
-                    ws.led_write_gen
-                });
+            ui::step_button(button_id, glyph, move |_window, cx| {
                 workspace.update(cx, |ws, _cx| {
                     ws.edit_led_params(|p| {
                         let get = |p: &LedParams| match field {
@@ -205,30 +201,8 @@ pub(crate) fn effects_panel(
                             _ => p.color = v,
                         }
                     });
+                    ws.schedule_led_write();
                 });
-                // Debounce: one LED write per adjustment burst
-                // instead of one per click (each write briefly
-                // restarts the effect on the device).
-                let workspace_bg = workspace.clone();
-                window
-                    .spawn(cx, async move |cx| {
-                        cx.background_executor().timer(LED_WRITE_DEBOUNCE).await;
-                        let mut cx2 = cx.clone();
-                        let current = workspace_bg.update(&mut cx2, |ws, _cx| {
-                            (ws.led_write_gen == generation)
-                                .then(|| ws.led_block.clone())
-                                .flatten()
-                        });
-                        if let Some(block) = current
-                            && let Err(e) = transport::write_led(&block)
-                        {
-                            workspace_bg.update(cx, |ws, cx| {
-                                ws.status = format!("Error: {e}");
-                                cx.notify();
-                            });
-                        }
-                    })
-                    .detach();
             })
         };
         gpui::div()
@@ -386,7 +360,8 @@ pub(crate) fn effects_panel(
                                         workspace_bg.update(cx, |ws, cx| {
                                             ws.fx_rgb_table = Some(table);
                                             ws.set_led_block(block);
-                                            ws.led_write_gen += 1;
+                                            ws.led_pending = false;
+                                            ws.fx_rgb_pending = false;
                                             ws.status = "Effect color applied".to_string();
                                             cx.notify();
                                         });
@@ -437,59 +412,22 @@ pub(crate) fn effects_panel(
                       workspace: Entity<Workspace>,
                       ch: usize,
                       delta: i16| {
-            ui::step_button(button_id, glyph, move |window, cx| {
-                let generation = workspace.update(cx, |ws, _cx| {
-                    ws.led_write_gen += 1;
+            ui::step_button(button_id, glyph, move |_window, cx| {
+                workspace.update(cx, |ws, _cx| {
                     let offset = ws.effect_rgb_record_offset();
-                    if let (Some(table), Some(offset)) = (&mut ws.fx_rgb_table, offset)
+                    let edited = if let (Some(table), Some(offset)) = (&mut ws.fx_rgb_table, offset)
                         && table.len() >= offset + 3
                     {
                         let v = table[offset + ch] as i16 + delta;
                         table[offset + ch] = v.clamp(0, 255) as u8;
+                        true
+                    } else {
+                        false
+                    };
+                    if edited {
+                        ws.schedule_fx_rgb_write();
                     }
-                    ws.led_write_gen
                 });
-                let workspace_bg = workspace.clone();
-                window
-                    .spawn(cx, async move |cx| {
-                        cx.background_executor().timer(LED_WRITE_DEBOUNCE).await;
-                        let mut cx2 = cx.clone();
-                        let current = workspace_bg.update(&mut cx2, |ws, _cx| {
-                            (ws.led_write_gen == generation)
-                                .then(|| (ws.fx_rgb_table.clone(), ws.led_block.clone()))
-                        });
-                        if let Some((Some(table), led_opt)) = current {
-                            let mut led_write: Option<Vec<u8>> = None;
-                            if let Some(mut block) = led_opt
-                                && let Some(id) = led_effect_id(&block)
-                                && let Some(mut p) = led_params(&block, id)
-                                && p.color != 0
-                            {
-                                p.color = 0;
-                                set_led_params(&mut block, id, p);
-                                led_write = Some(block);
-                            }
-                            let result = write_rgb_table(&table, led_write.as_deref());
-                            let msg = match result {
-                                Ok(()) => {
-                                    workspace_bg.update(cx, |ws, cx| {
-                                        ws.fx_rgb_table = Some(table);
-                                        if let Some(block) = led_write {
-                                            ws.set_led_block(block);
-                                        }
-                                        cx.notify();
-                                    });
-                                    return;
-                                }
-                                Err(e) => format!("Error: {e}"),
-                            };
-                            workspace_bg.update(cx, |ws, cx| {
-                                ws.status = msg;
-                                cx.notify();
-                            });
-                        }
-                    })
-                    .detach();
             })
         };
         rgb_row = rgb_row.child(
@@ -513,39 +451,16 @@ pub(crate) fn effects_panel(
                         let Some(offset) = ws.effect_rgb_record_offset() else {
                             return;
                         };
-                        let table_clone = {
-                            let Some(table) = &mut ws.fx_rgb_table else {
+                        {
+                            let Some(table) = ws.fx_rgb_table.as_mut() else {
                                 return;
                             };
                             if table.len() < offset + 3 {
                                 return;
                             }
                             table[offset + ch] = v;
-                            table.clone()
-                        };
-                        let mut led_write: Option<Vec<u8>> = None;
-                        if let Some(mut block) = ws.led_block.clone()
-                            && let Some(id) = led_effect_id(&block)
-                            && let Some(mut p) = led_params(&block, id)
-                            && p.color != 0
-                        {
-                            p.color = 0;
-                            set_led_params(&mut block, id, p);
-                            led_write = Some(block);
                         }
-                        let result = write_rgb_table(&table_clone, led_write.as_deref());
-                        match result {
-                            Ok(()) => {
-                                if let Some(block) = led_write {
-                                    ws.set_led_block(block);
-                                }
-                                ws.led_write_gen += 1;
-                                ws.status = "Effect color applied".to_string();
-                            }
-                            Err(e) => {
-                                ws.status = format!("Error: {e}");
-                            }
-                        }
+                        ws.schedule_fx_rgb_write();
                     }) as std::rc::Rc<dyn Fn(&mut Workspace, u8)>,
                 ))
                 .child(

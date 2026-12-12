@@ -77,25 +77,38 @@ fn main() {
                             }
                         });
                     }
-                    let pending_block = workspace_bg.update(&mut cx, |ws, _cx| {
-                        if ws.led_pending
-                            && ws
-                                .led_last_edit
-                                .is_some_and(|t| t.elapsed() >= workspace::LED_WRITE_DEBOUNCE)
-                        {
-                            ws.led_pending = false;
-                            ws.led_block.clone()
-                        } else {
-                            None
+                    let debounced =
+                        workspace_bg.update(&mut cx, |ws, _cx| ws.take_debounced_writes());
+                    if let Some(writes) = debounced {
+                        let result = (|| -> k::k681::transport::Result<()> {
+                            if let Some(table) = &writes.fx_table {
+                                k::k681::transport::write_rgb(table)?;
+                            }
+                            if let Some(block) = &writes.led_block {
+                                k::k681::transport::write_led(block)?;
+                            }
+                            Ok(())
+                        })();
+                        match result {
+                            Ok(()) => {
+                                if writes.led_before.is_some() {
+                                    workspace_bg.update(&mut cx, |ws, cx| {
+                                        if ws.led_block.as_ref() == writes.led_before.as_ref()
+                                            && let Some(block) = &writes.led_block
+                                        {
+                                            ws.set_led_block(block.clone());
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                workspace_bg.update(&mut cx, |ws, cx| {
+                                    ws.fail(e);
+                                    cx.notify();
+                                });
+                            }
                         }
-                    });
-                    if let Some(block) = pending_block
-                        && let Err(e) = k::k681::transport::write_led(&block)
-                    {
-                        workspace_bg.update(&mut cx, |ws, cx| {
-                            ws.status = format!("Error: {e}");
-                            cx.notify();
-                        });
                     }
                     while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
                         match event.id.as_ref() {
@@ -158,7 +171,7 @@ fn main() {
                             ws.music_streamer = None;
                             ws.music_preview = None;
                             ws.music_levels = [0; k::k681::music::BAND_COUNT];
-                            ws.status = format!("Music error: {error}");
+                            ws.fail_with("Music error", error);
                             cx.notify();
                         }
                         let snapshot = ws

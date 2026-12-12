@@ -231,7 +231,7 @@ pub(crate) fn keyboard_grid(
                                 }
                                 Err(e) => {
                                     workspace_bg.update(cx, |ws, cx| {
-                                        ws.status = format!("Error: {e}");
+                                        ws.fail(e);
                                         cx.notify();
                                     });
                                 }

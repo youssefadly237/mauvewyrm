@@ -136,7 +136,7 @@ pub(crate) fn rgb_panel(
                                 ws.led_backup = stored;
                                 ws.rgb_dirty = [false; 126];
                                 ws.custom_active = true;
-                                ws.led_write_gen += 1;
+                                ws.fx_rgb_pending = false;
                                 ws.status = "Custom colors applied".to_string();
                                 cx.notify();
                             });
