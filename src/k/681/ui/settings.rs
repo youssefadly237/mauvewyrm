@@ -463,14 +463,30 @@ pub(crate) fn settings_panel(
                 .gap_3()
                 .child(
                     gpui::div()
+                        .text_sm()
+                        .text_color(theme::COLOR_TEXT_MUTED)
+                        .child("OS mode:"),
+                )
+                .child(ui::icon(
+                    if is_mac {
+                        ui::ICON_APPLE
+                    } else {
+                        ui::ICON_WINDOWS11
+                    },
+                    15.0,
+                    theme::COLOR_TEXT_MUTED,
+                ))
+                .child(
+                    gpui::div()
                         .w(px(210.))
                         .text_sm()
                         .text_color(theme::COLOR_TEXT_MUTED)
-                        .child(if is_mac { "OS mode: Mac" } else { "OS mode: Windows" }),
+                        .child(if is_mac { "Mac" } else { "Windows" }),
                 )
-                .child(ui::button(
+                .child(ui::button_icon(
                     "set-osmode".to_string(),
-                    "Mac mode".to_string(),
+                    "Mac mode",
+                    Some(ui::ICON_APPLE),
                     is_mac,
                     workspace.clone(),
                     |ws| {

@@ -185,6 +185,12 @@ pub const ICON_ARROW_DOWN: char = '\u{f063}';
 pub const ICON_ARROWS_UP_DOWN: char = '\u{f07d}';
 /// Arrows left-right (horizontal scroll axis).
 pub const ICON_ARROWS_LEFT_RIGHT: char = '\u{f07e}';
+/// Apple logo (Mac OS mode).
+pub const ICON_APPLE: char = '\u{f179}';
+/// Windows 11 logo (Windows OS mode).
+pub const ICON_WINDOWS11: char = '\u{e8e5}';
+/// Linux (Tux) logo.
+pub const ICON_LINUX: char = '\u{f17c}';
 
 /// Icon glyph rendered in the embedded subset font at the given size.
 pub fn icon(glyph: char, size: f32, color: gpui::Rgba) -> impl IntoElement {

@@ -77,6 +77,9 @@ ICONS = {
     "ARROW_DOWN": 0xF063,
     "ARROWS_UP_DOWN": 0xF07D,
     "ARROWS_LEFT_RIGHT": 0xF07E,
+    "APPLE": 0xF179,
+    "WINDOWS11": 0xE8E5,
+    "LINUX": 0xF17C,
 }
 
 PINNED_TAG = "v3.4.0"

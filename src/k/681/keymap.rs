@@ -233,8 +233,8 @@ pub const COMMAND_ACTIONS: &[CommandAction] = &[
     },
     CommandAction {
         code: 0x52,
-        entry: [0x00, 0x08, 0xf0, 0x00],
-        name: "Command 0x52",
+        entry: [0x00, 0x08, 0x0f, 0x00],
+        name: "Lock computer",
     },
     CommandAction {
         code: 0x54,
@@ -273,13 +273,13 @@ pub const COMMAND_ACTIONS: &[CommandAction] = &[
     },
     CommandAction {
         code: 0x62,
-        entry: [0x07, 0x00, 0x00, 0x20],
-        name: "Command 0x62",
+        entry: [0x07, 0x00, 0x00, 0x02],
+        name: "Lock keyboard",
     },
     CommandAction {
         code: 0x63,
-        entry: [0x07, 0x00, 0x00, 0x40],
-        name: "Command 0x63",
+        entry: [0x07, 0x00, 0x00, 0x04],
+        name: "Reset",
     },
     CommandAction {
         code: 0x64,
@@ -318,18 +318,13 @@ pub const COMMAND_ACTIONS: &[CommandAction] = &[
     },
     CommandAction {
         code: 0x00,
-        entry: [0x00, 0x08, 0x0f, 0x00],
-        name: "Lock computer",
+        entry: [0x07, 0x00, 0x00, 0x0e],
+        name: "Switch to Windows",
     },
     CommandAction {
         code: 0x00,
-        entry: [0x07, 0x00, 0x00, 0x02],
-        name: "Lock keyboard",
-    },
-    CommandAction {
-        code: 0x00,
-        entry: [0x07, 0x00, 0x00, 0x04],
-        name: "Reset",
+        entry: [0x07, 0x00, 0x00, 0x0f],
+        name: "Switch to Mac",
     },
 ];
 
@@ -666,6 +661,16 @@ mod tests {
         assert_eq!(mouse(0x11), [0x01, 0x01, 0x01, 0x00]); // left button
         assert_eq!(media(0x22), [0x02, 0x00, 0x00, 0xcd]); // Play/Pause
         assert_eq!(command(0x61), [0x07, 0x00, 0x00, 0x01]); // Lock Win
+        assert!(
+            COMMAND_ACTIONS
+                .iter()
+                .any(|a| a.entry == [0x07, 0x00, 0x00, 0x0e])
+        );
+        assert!(
+            COMMAND_ACTIONS
+                .iter()
+                .any(|a| a.entry == [0x07, 0x00, 0x00, 0x0f])
+        );
     }
 
     #[test]
