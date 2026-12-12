@@ -15,6 +15,8 @@ pub(crate) struct MacrosPanelState {
     pub(crate) macros: Option<Vec<MacroDef>>,
     pub(crate) device_blob: Option<Vec<u8>>,
     pub(crate) selected: Option<usize>,
+    pub(crate) renaming: Option<usize>,
+    pub(crate) rename_seq: u64,
 }
 
 fn modifier_bit_for_vk(vk: u8) -> Option<u8> {
@@ -127,6 +129,7 @@ pub(crate) fn spawn_read_macros(
                         workspace_bg.update(cx, |ws, cx| {
                             ws.macro_device_blob = Some(blob);
                             ws.macro_selected = if count > 0 { Some(0) } else { None };
+                            ws.macro_renaming = None;
                             ws.macros = Some(defs);
                             ws.status = format!("Read {count} macros");
                             cx.notify();
@@ -250,6 +253,7 @@ pub(crate) fn macros_panel(
                 events: Vec::new(),
             });
             ws.macro_selected = Some(macros.len() - 1);
+            ws.macro_renaming = None;
         },
     );
 
@@ -269,6 +273,7 @@ pub(crate) fn macros_panel(
                 _ => false,
             };
             if removed {
+                ws.macro_renaming = None;
                 ws.remap_after_macro_delete(idx);
                 ws.status = "Deleted macro; assignments remapped".to_string();
             }
@@ -295,19 +300,38 @@ pub(crate) fn macros_panel(
     }
     for (idx, def) in macros.iter().enumerate() {
         let active = selected == Some(idx);
+        let editing_this = state.renaming == Some(idx);
         let workspace_b = workspace.clone();
-        list_rows = list_rows.child(
-            gpui::div()
-                .id(SharedString::from(format!("macro-item-{idx}")))
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .cursor_pointer()
-                .bg(theme::button_bg(active))
-                .text_color(theme::button_text(active))
-                .flex()
-                .items_baseline()
-                .gap_2()
+        let mut row = gpui::div()
+            .id(SharedString::from(format!("macro-item-{idx}")))
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .bg(theme::button_bg(active))
+            .text_color(theme::button_text(active))
+            .flex()
+            .items_center()
+            .gap_2();
+        if editing_this {
+            row = row.child(ui::InlineRename::new(
+                format!("macro-rename-{idx}-{}", state.rename_seq),
+                def.name.clone(),
+                "Macro name",
+                workspace.clone(),
+                std::rc::Rc::new(move |ws: &mut Workspace, value: String| {
+                    if !value.trim().is_empty()
+                        && let Some(macros) = &mut ws.macros
+                        && let Some(def) = macros.get_mut(idx)
+                    {
+                        def.name = value;
+                    }
+                    ws.macro_renaming = None;
+                }) as ui::TextApply,
+                |ws: &mut Workspace| ws.macro_renaming = None,
+            ));
+        } else {
+            row = row
                 .child(
                     gpui::div()
                         .flex_1()
@@ -320,14 +344,31 @@ pub(crate) fn macros_panel(
                         .text_xs()
                         .text_color(theme::COLOR_TEXT_MUTED)
                         .child(format!("{} steps", def.events.len())),
-                )
-                .on_click(move |_event, _window, cx| {
-                    workspace_b.update(cx, |ws, cx| {
+                );
+        }
+        if !editing_this {
+            row = row.tooltip(move |_window, cx| {
+                cx.new(|_| ui::HintTooltip::text("Double-click to rename"))
+                    .into()
+            });
+        }
+        list_rows = list_rows.child(row.on_click(move |event: &gpui::ClickEvent, _window, cx| {
+            workspace_b.update(cx, |ws, cx| {
+                match ui::row_click(editing_this, event.click_count()) {
+                    ui::RowClick::Ignore => {}
+                    ui::RowClick::BeginRename => {
                         ws.macro_selected = Some(idx);
-                        cx.notify();
-                    });
-                }),
-        );
+                        ws.macro_renaming = Some(idx);
+                        ws.macro_rename_seq += 1;
+                    }
+                    ui::RowClick::Select => {
+                        ws.macro_selected = Some(idx);
+                        ws.macro_renaming = None;
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
     let list_card = ui::group_icon(ui::ICON_LIST, "Macros", list_rows);
 
@@ -335,27 +376,6 @@ pub(crate) fn macros_panel(
     let mut editor = gpui::div().flex().flex_col().gap_3().flex_1().min_w(px(0.));
     if let Some(idx) = selected {
         let def = &macros[idx];
-        let name_row = gpui::div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(ui::TextInput::new(
-                "macro-name",
-                def.name.clone(),
-                "Macro name",
-                220.0,
-                workspace.clone(),
-                std::rc::Rc::new(move |ws: &mut Workspace, value: String| {
-                    if !value.trim().is_empty()
-                        && let Some(macros) = &mut ws.macros
-                        && let Some(def) = macros.get_mut(idx)
-                    {
-                        def.name = value;
-                    }
-                }) as ui::TextApply,
-            ));
-        editor = editor.child(name_row);
-
         let mut steps = gpui::div().flex().flex_col().gap_1();
         steps = steps.child(
             gpui::div()

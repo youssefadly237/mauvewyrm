@@ -57,7 +57,6 @@ fn main() {
         // App-level background loop: drains tray events and polls the
         // music streamer. Lives independently of any window, so the
         // app keeps running (and music keeps playing) with no window.
-        static BACKGROUND_TASK: std::sync::OnceLock<gpui::Task<()>> = std::sync::OnceLock::new();
         let workspace_bg = workspace.clone();
         let task = cx.spawn(move |cx: &mut gpui::AsyncApp| {
             let cx = cx.clone();
@@ -154,6 +153,14 @@ fn main() {
                         }
                     }
                     workspace_bg.update(&mut cx, |ws, cx| {
+                        if let Some(error) = ws.music_streamer.as_ref().and_then(|s| s.take_error())
+                        {
+                            ws.music_streamer = None;
+                            ws.music_preview = None;
+                            ws.music_levels = [0; k::k681::music::BAND_COUNT];
+                            ws.status = format!("Music error: {error}");
+                            cx.notify();
+                        }
                         let snapshot = ws
                             .music_streamer
                             .as_ref()
@@ -169,7 +176,7 @@ fn main() {
                 }
             }
         });
-        let _ = BACKGROUND_TASK.set(task);
+        task.detach();
 
         // Quit when the last window closes only if quitting was
         // requested (or no tray exists to reopen from).

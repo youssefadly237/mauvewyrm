@@ -218,6 +218,55 @@ pub fn device_dot(connected: bool, size: f32) -> impl IntoElement {
         })
 }
 
+pub(crate) struct HintTooltip {
+    lines: Vec<String>,
+    emphasize_first: bool,
+}
+
+impl HintTooltip {
+    pub(crate) fn new(lines: Vec<String>, emphasize_first: bool) -> Self {
+        Self {
+            lines,
+            emphasize_first,
+        }
+    }
+
+    pub(crate) fn text(text: &str) -> Self {
+        Self {
+            lines: vec![text.to_string()],
+            emphasize_first: false,
+        }
+    }
+}
+
+impl gpui::Render for HintTooltip {
+    fn render(
+        &mut self,
+        _window: &mut gpui::Window,
+        _cx: &mut gpui::Context<Self>,
+    ) -> impl IntoElement {
+        gpui::div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded_sm()
+            .bg(theme::COLOR_BG_INSET)
+            .border_1()
+            .border_color(theme::COLOR_BORDER_RAISED)
+            .children(self.lines.iter().enumerate().map(|(idx, line)| {
+                gpui::div()
+                    .text_xs()
+                    .text_color(if idx == 0 && self.emphasize_first {
+                        theme::COLOR_TEXT_ACTIVE
+                    } else {
+                        theme::COLOR_TEXT
+                    })
+                    .child(line.clone())
+            }))
+    }
+}
+
 /// Run a button apply callback, then push any running music stream a
 /// fresh config and notify.
 fn apply_and_push_music_config(
@@ -227,7 +276,7 @@ fn apply_and_push_music_config(
 ) {
     workspace.update(cx, |ws, cx| {
         apply(ws);
-        ws.push_music_config();
+        ws.music_config_changed();
         cx.notify();
     });
 }
@@ -379,7 +428,7 @@ fn numeric_step(ctx: NumericStep, delta: i16, window: &mut Window, cx: &mut App)
     let value = (current + delta).clamp(0, ctx.max as i16) as u8;
     ctx.workspace.update(cx, |ws, _cx| {
         (ctx.apply)(ws, value);
-        ws.push_music_config();
+        ws.music_config_changed();
     });
     let committed = value.to_string();
     ctx.state.update(cx, |state, cx| {
@@ -604,7 +653,7 @@ impl gpui::RenderOnce for NumericInput {
                                 let value = parsed.min(max as u16) as u8;
                                 workspace_key.update(cx, |ws, _cx| {
                                     apply_key(ws, value);
-                                    ws.push_music_config();
+                                    ws.music_config_changed();
                                 });
                                 let committed = value.to_string();
                                 state_key.update(cx, |state, cx| {
@@ -732,6 +781,7 @@ struct TextInputState {
     blink_visible: bool,
     blink_generation: usize,
     blink_running: bool,
+    auto_focused: bool,
     digits_only: bool,
     max_len: usize,
 }
@@ -759,6 +809,7 @@ impl TextInputState {
             blink_visible: true,
             blink_generation: 0,
             blink_running: false,
+            auto_focused: false,
             digits_only,
             max_len,
         }
@@ -1465,6 +1516,7 @@ pub struct TextInput {
     width: f32,
     workspace: Entity<Workspace>,
     apply: TextApply,
+    auto_focus: bool,
 }
 
 impl TextInput {
@@ -1483,7 +1535,15 @@ impl TextInput {
             width,
             workspace,
             apply,
+            auto_focus: false,
         }
+    }
+
+    /// Focus the field the first time this instance renders. Give each
+    /// editing session a fresh id so the focus happens once per session.
+    pub fn with_auto_focus(mut self) -> Self {
+        self.auto_focus = true;
+        self
     }
 }
 
@@ -1494,6 +1554,10 @@ impl gpui::RenderOnce for TextInput {
         });
         let focus_handle = state.read(cx).focus_handle.clone();
         let focused = window.focused(cx).is_some_and(|h| h == focus_handle);
+        if self.auto_focus && !focused && !state.read(cx).auto_focused {
+            state.update(cx, |state, _cx| state.auto_focused = true);
+            window.focus(&focus_handle, cx);
+        }
         if !focused && state.read(cx).blink_running {
             state.update(cx, |state, _cx| state.stop_blink());
         }
@@ -1660,6 +1724,100 @@ impl gpui::RenderOnce for TextInput {
     }
 }
 
+/// Workspace mutation callback for [`InlineRename`] cancel.
+pub type WorkspaceApply = std::rc::Rc<dyn Fn(&mut Workspace)>;
+
+/// What a click on a renameable list row means.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RowClick {
+    Ignore,
+    Select,
+    BeginRename,
+}
+
+pub fn row_click(editing_this: bool, click_count: usize) -> RowClick {
+    if editing_this {
+        RowClick::Ignore
+    } else if click_count == 2 {
+        RowClick::BeginRename
+    } else {
+        RowClick::Select
+    }
+}
+
+/// Inline rename editor: an auto-focused text field plus a cancel
+/// glyph. `apply` runs on Enter, `cancel` on the glyph. Give each
+/// editing session a fresh `id` so the field mounts (and focuses)
+/// once per session.
+const RENAME_WIDTH: f32 = 148.0;
+
+#[derive(gpui::IntoElement)]
+pub struct InlineRename {
+    id: SharedString,
+    value: String,
+    placeholder: String,
+    workspace: Entity<Workspace>,
+    apply: TextApply,
+    cancel: WorkspaceApply,
+}
+
+impl InlineRename {
+    pub fn new(
+        id: impl Into<SharedString>,
+        value: String,
+        placeholder: &str,
+        workspace: Entity<Workspace>,
+        apply: TextApply,
+        cancel: impl Fn(&mut Workspace) + 'static,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            value,
+            placeholder: placeholder.to_string(),
+            workspace,
+            apply,
+            cancel: std::rc::Rc::new(cancel),
+        }
+    }
+}
+
+impl gpui::RenderOnce for InlineRename {
+    fn render(self, _window: &mut gpui::Window, _cx: &mut gpui::App) -> impl IntoElement {
+        let workspace_cancel = self.workspace.clone();
+        let cancel = self.cancel.clone();
+        let cancel_id = SharedString::from(format!("{}-cancel", self.id));
+        gpui::div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                TextInput::new(
+                    self.id.clone(),
+                    self.value.clone(),
+                    &self.placeholder,
+                    RENAME_WIDTH,
+                    self.workspace.clone(),
+                    self.apply.clone(),
+                )
+                .with_auto_focus(),
+            )
+            .child(
+                gpui::div()
+                    .id(cancel_id)
+                    .px_1()
+                    .cursor_pointer()
+                    .text_color(theme::COLOR_TEXT_MUTED)
+                    .child(icon(ICON_CLOSE, 11.0, theme::COLOR_TEXT_MUTED))
+                    .on_click(move |_event, _window, cx| {
+                        workspace_cancel.update(cx, |ws, cx| {
+                            cancel(ws);
+                            cx.notify();
+                        });
+                    }),
+            )
+    }
+}
+
 /// Parameters for [`numeric_stepper`].
 pub struct NumericStepperParams<'a> {
     pub id: &'a str,
@@ -1746,7 +1904,7 @@ pub fn numeric_stepper(params: NumericStepperParams) -> impl IntoElement {
                 } else {
                     dec_scroll(ws);
                 }
-                ws.push_music_config();
+                ws.music_config_changed();
                 cx.notify();
             });
             cx.stop_propagation();

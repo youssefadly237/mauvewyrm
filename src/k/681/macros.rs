@@ -1,6 +1,18 @@
 //! Macro blob encoding/decoding: header pairs, named entries, and
 //! 4-byte events (packed type/up/delay/usage).
 
+#[derive(Debug, thiserror::Error)]
+pub enum DecodeError {
+    #[error("macro entry out of bounds")]
+    EntryOutOfBounds,
+    #[error("empty macro entry")]
+    EmptyEntry,
+    #[error("macro name out of bounds")]
+    NameOutOfBounds,
+}
+
+pub type Result<T> = std::result::Result<T, DecodeError>;
+
 /// One macro event: 20-bit delay before it fires, plus its payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MacroEvent {
@@ -64,7 +76,7 @@ fn encode_event(event: &MacroEvent) -> [u8; 4] {
 }
 
 /// Decode a full macro blob into definitions.
-pub fn decode_blob(blob: &[u8]) -> Result<Vec<MacroDef>, String> {
+pub fn decode_blob(blob: &[u8]) -> Result<Vec<MacroDef>> {
     let mut macros = Vec::new();
     for pair in 0..header_count(blob) {
         let off = u16::from_le_bytes([blob[pair * 4], blob[pair * 4 + 1]]) as usize;
@@ -74,21 +86,21 @@ pub fn decode_blob(blob: &[u8]) -> Result<Vec<MacroDef>, String> {
         }
         let entry = blob
             .get(off..off + size)
-            .ok_or_else(|| "macro entry out of bounds".to_string())?;
+            .ok_or(DecodeError::EntryOutOfBounds)?;
         let (name, events) = decode_entry(entry)?;
         macros.push(MacroDef { name, events });
     }
     Ok(macros)
 }
 
-fn decode_entry(entry: &[u8]) -> Result<(String, Vec<MacroEvent>), String> {
+fn decode_entry(entry: &[u8]) -> Result<(String, Vec<MacroEvent>)> {
     if entry.is_empty() {
-        return Err("empty macro entry".to_string());
+        return Err(DecodeError::EmptyEntry);
     }
     let name_len = entry[0] as usize;
     let name_end = 1 + name_len;
     if name_end > entry.len() {
-        return Err("macro name out of bounds".to_string());
+        return Err(DecodeError::NameOutOfBounds);
     }
     let units: Vec<u16> = entry[1..name_end]
         .as_chunks::<2>()

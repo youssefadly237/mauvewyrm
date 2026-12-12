@@ -7,7 +7,7 @@
 
 use super::engine::{MusicEngine, gain_value};
 use super::moving_average;
-use super::{AudioCapture, BAND_COUNT, GAIN_DEFAULT_INDEX, SMOOTHNESS_DEFAULT};
+use super::{AudioCapture, AudioError, BAND_COUNT, GAIN_DEFAULT_INDEX, SMOOTHNESS_DEFAULT};
 use crate::k::k681::protocol::MUSIC_FRAME_LEN;
 use crate::k::k681::transport;
 use std::collections::VecDeque;
@@ -17,6 +17,16 @@ use std::time::Duration;
 
 /// Interval between streamed color frames (~16 fps).
 pub const FRAME_INTERVAL: Duration = Duration::from_millis(62);
+
+#[derive(Debug, thiserror::Error)]
+pub enum StreamError {
+    #[error("device: {0}")]
+    Transport(#[from] transport::TransportError),
+    #[error(transparent)]
+    Audio(#[from] AudioError),
+}
+
+pub type StreamResult<T> = Result<T, StreamError>;
 
 /// Settings for one streaming session.
 #[derive(Clone, Debug)]
@@ -66,8 +76,8 @@ pub struct MusicStreamer {
 
 impl MusicStreamer {
     /// Start capturing audio and streaming color frames.
-    pub fn start(config: StreamConfig) -> Result<Self, String> {
-        let writer = transport::MusicWriter::open().map_err(|e| e.to_string())?;
+    pub fn start(config: StreamConfig) -> StreamResult<Self> {
+        let writer = transport::MusicWriter::open()?;
         let capture = AudioCapture::start_sink(config.sink.as_deref())?;
         let shared = Arc::new(Shared {
             error: Mutex::new(None),
@@ -140,9 +150,10 @@ impl MusicStreamer {
         *self.shared.latest_bands.lock().unwrap()
     }
 
-    /// Last transport error, if the stream stopped because of one.
-    pub fn error(&self) -> Option<String> {
-        self.shared.error.lock().unwrap().clone()
+    /// Transport error that stopped the stream, if any. Taken so the
+    /// caller reports it once.
+    pub fn take_error(&self) -> Option<String> {
+        self.shared.error.lock().unwrap().take()
     }
 
     pub fn is_running(&self) -> bool {

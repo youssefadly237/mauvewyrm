@@ -1,10 +1,14 @@
 #![allow(dead_code)]
 //! Minimal HID transport for the K681 config interface.
 //!
-//! The transport is deliberately stateless: each operation opens interface 1 by
-//! VID/PID, sends the 520-byte feature report, and closes the handle again.
-//! The blocking I/O stays easy to move onto a background executor from the
-//! GPUI layer.
+//! All traffic shares one connection to interface 1, serialized through a
+//! mutex: the firmware answers one feature exchange at a time, so config
+//! operations and streamed music frames must never interleave on separate
+//! handles (responses would cross and look like a missing device). The
+//! handle opens lazily on first use, is verified against the LED-block
+//! signature, and is dropped after any failed operation so the next one
+//! reopens it. The blocking I/O stays easy to move onto a background
+//! executor from the GPUI layer.
 
 use super::protocol::{
     COLOR_GROUP_BODY_LEN, CONFIG_INTERFACE_NUMBER, Command, DEFAULT_COLOR_GROUP, HDR_COMMAND,
@@ -14,6 +18,7 @@ use super::protocol::{
     PRODUCT_ID, REPORT_ID, RGB_TABLE_LEN, VENDOR_ID,
 };
 use hidapi::HidApi;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -23,29 +28,29 @@ pub struct K681Device {
     product: &'static str,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, thiserror::Error)]
 pub enum TransportError {
+    /// No device matching the K681 VID/PID on the config interface.
+    #[error("K681 config interface not found")]
     NoDevice,
-    Hid(String),
+    /// A device matched the VID/PID but its LED block lacks the K681
+    /// signature, so traffic to it is refused.
+    #[error("device did not answer as a K681 (LED block signature mismatch)")]
+    WrongDevice,
+    #[error("HID: {0}")]
+    Hid(#[from] hidapi::HidError),
+    #[error("invalid HID report")]
     InvalidReport,
+    #[error("wrong report length: expected {expected} bytes, got {actual}")]
+    WrongLength { expected: usize, actual: usize },
 }
-
-impl std::fmt::Display for TransportError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoDevice => write!(f, "K681 config interface not found"),
-            Self::Hid(s) => write!(f, "HID: {s}"),
-            Self::InvalidReport => write!(f, "invalid HID report"),
-        }
-    }
-}
-
-impl std::error::Error for TransportError {}
 
 pub type Result<T> = std::result::Result<T, TransportError>;
 
-fn open_device() -> Result<hidapi::HidDevice> {
-    let api = HidApi::new().map_err(|e| TransportError::Hid(e.to_string()))?;
+/// Open interface 1 by VID/PID and verify the K681 LED-block signature.
+/// Callers must hold the connection lock (see [`with_device`]).
+fn open_verified_device() -> Result<hidapi::HidDevice> {
+    let api = HidApi::new()?;
     let info = api
         .device_list()
         .find(|d| {
@@ -54,9 +59,7 @@ fn open_device() -> Result<hidapi::HidDevice> {
                 && d.interface_number() == CONFIG_INTERFACE_NUMBER
         })
         .ok_or(TransportError::NoDevice)?;
-    let dev = info
-        .open_device(&api)
-        .map_err(|e| TransportError::Hid(e.to_string()))?;
+    let dev = info.open_device(&api)?;
     // The VID/PID is a generic OEM pairing shared by many keyboards.
     // Verify the K681 LED-block signature before any traffic so writes
     // aimed at a look-alike device are refused instead of corrupting it.
@@ -69,9 +72,35 @@ fn open_device() -> Result<hidapi::HidDevice> {
         LED_BLOCK_LEN as u16,
     )?;
     if !led_block_valid(extract_body(&report, LED_BLOCK_LEN)?) {
-        return Err(TransportError::NoDevice);
+        return Err(TransportError::WrongDevice);
     }
     Ok(dev)
+}
+
+/// The one shared connection, opened lazily and verified on first use.
+fn connection() -> &'static Mutex<Option<hidapi::HidDevice>> {
+    static CONNECTION: OnceLock<Mutex<Option<hidapi::HidDevice>>> = OnceLock::new();
+    CONNECTION.get_or_init(|| Mutex::new(None))
+}
+
+/// Run `f` against the shared device with the connection lock held for the
+/// whole operation, so exchanges never interleave. A failed operation
+/// drops the handle; the next one reopens and re-verifies it.
+fn with_device<T>(f: impl FnOnce(&hidapi::HidDevice) -> Result<T>) -> Result<T> {
+    let mut guard = connection()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.is_none() {
+        *guard = Some(open_verified_device()?);
+    }
+    let dev = guard.as_ref().expect("connection just opened");
+    match f(dev) {
+        Ok(value) => Ok(value),
+        Err(e) => {
+            *guard = None;
+            Err(e)
+        }
+    }
 }
 
 /// Cheap presence check (descriptor enumeration only, no HID exchange):
@@ -103,8 +132,7 @@ pub fn feature_exchange(
     page: u8,
     plen: u16,
 ) -> Result<Vec<u8>> {
-    let dev = open_device()?;
-    feature_exchange_on(&dev, cmd, param, pages, page, plen)
+    with_device(|dev| feature_exchange_on(dev, cmd, param, pages, page, plen))
 }
 
 fn feature_exchange_on(
@@ -126,16 +154,14 @@ fn feature_exchange_on(
     request[HDR_LENGTH_LO] = length_lo;
     request[HDR_LENGTH_HI] = length_hi;
 
-    dev.send_feature_report(&request)
-        .map_err(|e| TransportError::Hid(e.to_string()))?;
+    dev.send_feature_report(&request)?;
 
     // Give the firmware time to answer.
     thread::sleep(Duration::from_millis(50));
 
     let mut response = vec![0u8; PACKET_LEN];
     response[HDR_REPORT_ID] = REPORT_ID;
-    dev.get_feature_report(&mut response)
-        .map_err(|e| TransportError::Hid(e.to_string()))?;
+    dev.get_feature_report(&mut response)?;
 
     Ok(response)
 }
@@ -161,20 +187,18 @@ fn build_write_request_paged(cmd: Command, param: u8, pages: u8, page: u8, data:
 }
 
 fn write_command(cmd: Command, param: u8, data: &[u8]) -> Result<()> {
-    let dev = open_device()?;
     let request = build_write_request(cmd, param, data);
+    with_device(|dev| {
+        dev.send_feature_report(&request)?;
 
-    dev.send_feature_report(&request)
-        .map_err(|e| TransportError::Hid(e.to_string()))?;
+        thread::sleep(Duration::from_millis(50));
 
-    thread::sleep(Duration::from_millis(50));
+        let mut response = vec![0u8; PACKET_LEN];
+        response[HDR_REPORT_ID] = REPORT_ID;
+        dev.get_feature_report(&mut response)?;
 
-    let mut response = vec![0u8; PACKET_LEN];
-    response[HDR_REPORT_ID] = REPORT_ID;
-    dev.get_feature_report(&mut response)
-        .map_err(|e| TransportError::Hid(e.to_string()))?;
-
-    Ok(())
+        Ok(())
+    })
 }
 
 fn extract_body(report: &[u8], len: usize) -> Result<&[u8]> {
@@ -190,7 +214,10 @@ fn read_body(cmd: Command, param: u8, len: usize) -> Result<Vec<u8>> {
 
 fn write_body(cmd: Command, param: u8, data: &[u8], expected_len: usize) -> Result<()> {
     if data.len() != expected_len {
-        return Err(TransportError::InvalidReport);
+        return Err(TransportError::WrongLength {
+            expected: expected_len,
+            actual: data.len(),
+        });
     }
     write_command(cmd, param, data)
 }
@@ -218,7 +245,7 @@ pub fn read_color_groups() -> Result<Vec<u8>> {
 }
 
 pub fn is_connected() -> bool {
-    open_device().is_ok()
+    with_device(|_| Ok(())).is_ok()
 }
 
 pub fn read_all_matrix() -> Result<Vec<u8>> {
@@ -240,7 +267,10 @@ pub fn write_led(data: &[u8]) -> Result<()> {
 pub fn write_all_matrix(data: &[u8]) -> Result<()> {
     let expected = MATRIX_LEN * usize::from(MATRIX_LAYER_COUNT);
     if data.len() != expected {
-        return Err(TransportError::InvalidReport);
+        return Err(TransportError::WrongLength {
+            expected,
+            actual: data.len(),
+        });
     }
     for layer in 0..MATRIX_LAYER_COUNT {
         let start = usize::from(layer) * MATRIX_LEN;
@@ -395,11 +425,14 @@ fn read_macro_page(dev: &hidapi::HidDevice, page: u8, pages: u8) -> Result<Vec<u
 /// header pairs (see `macros::blob_len`), then the remaining pages are
 /// fetched with the correct page count.
 pub fn read_macro_blob() -> Result<Vec<u8>> {
-    let dev = open_device()?;
+    with_device(read_macro_blob_on)
+}
+
+fn read_macro_blob_on(dev: &hidapi::HidDevice) -> Result<Vec<u8>> {
     // Probe page 0 first; its header pairs give the true blob length.
     // If the probe itself fails (firmware may reject a placeholder page
     // count), fall back to reading the 0x1000-byte default size.
-    if let Ok(first) = read_macro_page(&dev, 0, 1) {
+    if let Ok(first) = read_macro_page(dev, 0, 1) {
         let total = super::macros::blob_len(&first).min(super::protocol::MACRO_MAX_LEN);
         if total <= MACRO_PAGE_LEN {
             return Ok(first[..total].to_vec());
@@ -407,7 +440,7 @@ pub fn read_macro_blob() -> Result<Vec<u8>> {
         let pages = total.div_ceil(MACRO_PAGE_LEN) as u8;
         let mut blob = first;
         for page in 1..pages {
-            let chunk = read_macro_page(&dev, page, pages)?;
+            let chunk = read_macro_page(dev, page, pages)?;
             let take = (total - blob.len()).min(MACRO_PAGE_LEN);
             blob.extend_from_slice(&chunk[..take]);
         }
@@ -416,7 +449,7 @@ pub fn read_macro_blob() -> Result<Vec<u8>> {
     }
     let mut blob = Vec::with_capacity(0x1000);
     for page in 0..8u8 {
-        blob.extend_from_slice(&read_macro_page(&dev, page, 8)?);
+        blob.extend_from_slice(&read_macro_page(dev, page, 8)?);
     }
     let total = super::macros::blob_len(&blob).min(0x1000);
     blob.truncate(total);
@@ -425,7 +458,10 @@ pub fn read_macro_blob() -> Result<Vec<u8>> {
 
 /// Write the full macro blob in 512-byte pages (`SetMacro` paging).
 pub fn write_macro_blob(data: &[u8]) -> Result<()> {
-    let dev = open_device()?;
+    with_device(|dev| write_macro_blob_on(dev, data))
+}
+
+fn write_macro_blob_on(dev: &hidapi::HidDevice, data: &[u8]) -> Result<()> {
     let pages = if data.is_empty() {
         1
     } else {
@@ -440,43 +476,43 @@ pub fn write_macro_blob(data: &[u8]) -> Result<()> {
             &[][..]
         };
         let request = build_write_request_paged(Command::Macro, PARAM_NONE, pages, page, chunk);
-        dev.send_feature_report(&request)
-            .map_err(|e| TransportError::Hid(e.to_string()))?;
+        dev.send_feature_report(&request)?;
         thread::sleep(Duration::from_millis(50));
         let mut response = vec![0u8; PACKET_LEN];
         response[HDR_REPORT_ID] = REPORT_ID;
-        dev.get_feature_report(&mut response)
-            .map_err(|e| TransportError::Hid(e.to_string()))?;
+        dev.get_feature_report(&mut response)?;
     }
     Ok(())
 }
 
-/// Persistent-connection music frame writer for streaming.
+/// Music frame writer for streaming.
 ///
-/// Unlike [`write_music_frame`] (which opens the device, sleeps 50ms, and
-/// reads a response per call, fine for one-off writes), this keeps the
-/// device open and sends frames fire-and-forget, so a stream can run at
-/// full frame rate without the per-frame open/sleep overhead.
-pub struct MusicWriter {
-    dev: hidapi::HidDevice,
-}
+/// Unlike [`write_music_frame`] (which sleeps 50ms and reads a response per
+/// call, fine for one-off writes), frames here are fire-and-forget through
+/// the shared connection, so a stream can run at full frame rate without
+/// per-frame overhead. Each send still takes the connection lock briefly,
+/// so frames never interleave with a config exchange on another thread.
+pub struct MusicWriter;
 
 impl MusicWriter {
+    /// Open (or reuse) the shared connection, verifying the device.
     pub fn open() -> Result<Self> {
-        Ok(Self {
-            dev: open_device()?,
-        })
+        with_device(|_| Ok(()))?;
+        Ok(Self)
     }
 
     pub fn write_frame(&self, data: &[u8]) -> Result<()> {
         if data.len() != MUSIC_FRAME_LEN {
-            return Err(TransportError::InvalidReport);
+            return Err(TransportError::WrongLength {
+                expected: MUSIC_FRAME_LEN,
+                actual: data.len(),
+            });
         }
         let request = build_write_request(Command::ScreenParam, PARAM_NONE, data);
-        self.dev
-            .send_feature_report(&request)
-            .map_err(|e| TransportError::Hid(e.to_string()))?;
-        Ok(())
+        with_device(|dev| {
+            dev.send_feature_report(&request)?;
+            Ok(())
+        })
     }
 }
 
@@ -510,7 +546,7 @@ mod tests {
     fn write_all_matrix_rejects_a_single_layer() {
         assert!(matches!(
             write_all_matrix(&[0u8; MATRIX_LEN]),
-            Err(TransportError::InvalidReport)
+            Err(TransportError::WrongLength { .. })
         ));
     }
 
@@ -518,7 +554,7 @@ mod tests {
     fn write_all_matrix_rejects_wrong_total_length() {
         assert!(matches!(
             write_all_matrix(&[0u8; 1000]),
-            Err(TransportError::InvalidReport)
+            Err(TransportError::WrongLength { .. })
         ));
     }
 
@@ -536,7 +572,7 @@ mod tests {
     fn color_group_writer_rejects_wrong_length() {
         assert!(matches!(
             write_color_groups(&[0u8; COLOR_GROUP_BODY_LEN - 1]),
-            Err(TransportError::InvalidReport)
+            Err(TransportError::WrongLength { .. })
         ));
     }
 
@@ -544,11 +580,11 @@ mod tests {
     fn music_frame_writer_rejects_wrong_length() {
         assert!(matches!(
             write_music_frame(&[0u8; MUSIC_FRAME_LEN - 1]),
-            Err(TransportError::InvalidReport)
+            Err(TransportError::WrongLength { .. })
         ));
         assert!(matches!(
             write_music_frame(&[0u8; MUSIC_FRAME_LEN + 1]),
-            Err(TransportError::InvalidReport)
+            Err(TransportError::WrongLength { .. })
         ));
     }
 

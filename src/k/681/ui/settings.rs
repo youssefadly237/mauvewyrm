@@ -1,12 +1,29 @@
 //! Device status, hardware settings, and profile capture/flash panel.
 
-use crate::k::k681::protocol::{LED_SENSITIVITY_OFFSET, LED_SLEEP_OFFSET, LED_TOGGLE_OFFSET};
+use crate::k::k681::protocol::{
+    COLOR_GROUP_BODY_LEN, LED_SENSITIVITY_OFFSET, LED_SLEEP_OFFSET, LED_TOGGLE_OFFSET,
+    MACRO_MAX_LEN,
+};
 use crate::k::k681::transport;
 use crate::theme;
 use crate::ui;
 use crate::workspace::Workspace;
 use gpui::prelude::*;
 use gpui::{Entity, IntoElement, SharedString, Styled};
+
+struct Written {
+    matrix: bool,
+    led: bool,
+    rgb: bool,
+    color_groups: bool,
+    macro_blob: bool,
+}
+
+impl Written {
+    fn any(&self) -> bool {
+        self.matrix || self.led || self.rgb || self.color_groups || self.macro_blob
+    }
+}
 
 pub(crate) fn profiles_group(workspace: Entity<Workspace>) -> impl IntoElement {
     let row = gpui::div()
@@ -34,37 +51,50 @@ pub(crate) fn profiles_group(workspace: Entity<Workspace>) -> impl IntoElement {
                                 transport::read_led(),
                                 transport::read_all_matrix(),
                                 transport::read_rgb(),
+                                transport::read_color_groups(),
+                                transport::read_macro_blob(),
                             );
-                            let msg = match result {
-                                (Ok(led), Ok(matrix), Ok(rgb)) => {
-                                    let mut ok_msg = format!(
-                                        "Captured LED {}B, matrix {}B, RGB table {}B",
-                                        led.len(),
-                                        matrix.len(),
-                                        rgb.len()
-                                    );
-                                    workspace_bg.update(cx, |ws, cx| {
-                                        if let Some(idx) = ws.selected_profile {
-                                            if idx < ws.profiles.len() {
-                                                ws.profiles[idx].led = led.clone();
-                                                ws.set_led_block(led.clone());
-                                                ws.profiles[idx].matrix = matrix;
-                                                ws.profiles[idx].rgb = rgb;
-                                                ws.save_profiles();
-                                            } else {
-                                                ok_msg = "No selected profile".to_string();
-                                            }
-                                        } else {
-                                            ok_msg = "No selected profile".to_string();
-                                        }
-                                        ws.status = ok_msg.clone();
-                                        cx.notify();
-                                    });
-                                    ok_msg
-                                }
-                                (Err(e), _, _) => format!("Error: {e}"),
-                                (_, Err(e), _) => format!("Error: {e}"),
-                                (_, _, Err(e)) => format!("Error: {e}"),
+                            let first_error = [
+                                &result.0, &result.1, &result.2, &result.3, &result.4,
+                            ]
+                            .iter()
+                            .find_map(|r| r.as_ref().err());
+                            let msg = if let Some(e) = first_error {
+                                format!("Error: {e}")
+                            } else {
+                                let (Ok(led), Ok(matrix), Ok(rgb), Ok(color_groups), Ok(macro_blob)) =
+                                    result
+                                else {
+                                    unreachable!("first_error checked above")
+                                };
+                                let mut msg = format!(
+                                    "Captured LED {}B, matrix {}B, RGB table {}B, color groups {}B, macros {}B",
+                                    led.len(),
+                                    matrix.len(),
+                                    rgb.len(),
+                                    color_groups.len(),
+                                    macro_blob.len()
+                                );
+                                workspace_bg.update(cx, |ws, cx| {
+                                    let captured = ws
+                                        .selected_profile
+                                        .is_some_and(|idx| idx < ws.profiles.len());
+                                    if captured {
+                                        let idx = ws.selected_profile.expect("checked above");
+                                        ws.profiles[idx].led = led.clone();
+                                        ws.set_led_block(led.clone());
+                                        ws.profiles[idx].matrix = matrix;
+                                        ws.profiles[idx].rgb = rgb;
+                                        ws.profiles[idx].color_groups = color_groups;
+                                        ws.profiles[idx].macro_blob = macro_blob;
+                                        ws.save_profiles();
+                                    } else {
+                                        msg = "No selected profile".to_string();
+                                    }
+                                    ws.status = msg.clone();
+                                    cx.notify();
+                                });
+                                msg
                             };
                             workspace_bg.update(cx, |ws, cx| {
                                 ws.status = msg;
@@ -91,7 +121,7 @@ pub(crate) fn profiles_group(workspace: Entity<Workspace>) -> impl IntoElement {
                             let ws = workspace.read(cx);
                             ws.selected_profile
                                 .and_then(|idx| ws.profiles.get(idx))
-                                .map(|p| (p.led.clone(), p.matrix.clone(), p.rgb.clone()))
+                                .cloned()
                         };
                         workspace.update(cx, |ws, cx| {
                             ws.status = "Flashing...".to_string();
@@ -100,33 +130,91 @@ pub(crate) fn profiles_group(workspace: Entity<Workspace>) -> impl IntoElement {
                         let workspace_bg = workspace.clone();
                         window.spawn(cx, async move |cx| {
                             let msg = match snapshot {
-                                Some((led, matrix, rgb)) => {
-                                    let sizes_ok = led.len() == 128
-                                        && matrix.len() == 2048
-                                        && (rgb.is_empty() || rgb.len() == 512);
+                                Some(profile) => {
+                                    let sizes_ok = profile.led.len() == 128
+                                        && profile.matrix.len() == 2048
+                                        && (profile.rgb.is_empty() || profile.rgb.len() == 512)
+                                        && (profile.color_groups.is_empty()
+                                            || profile.color_groups.len() == COLOR_GROUP_BODY_LEN)
+                                        && profile.macro_blob.len() <= MACRO_MAX_LEN;
                                     if !sizes_ok {
                                         format!(
-                                            "Profile sizes are LED {}B, matrix {}B, RGB table {}B; expected 128/2048/512",
-                                            led.len(),
-                                            matrix.len(),
-                                            rgb.len()
+                                            "Profile sizes are LED {}B, matrix {}B, RGB table {}B, color groups {}B, macros {}B; expected 128/2048/512/{}/<={}",
+                                            profile.led.len(),
+                                            profile.matrix.len(),
+                                            profile.rgb.len(),
+                                            profile.color_groups.len(),
+                                            profile.macro_blob.len(),
+                                            COLOR_GROUP_BODY_LEN,
+                                            MACRO_MAX_LEN
                                         )
                                     } else {
-                                        let mat_res =
-                                            transport::write_all_matrix(&matrix);
-                                        let led_res = transport::write_led(&led);
-                                        let rgb_res = if rgb.is_empty() {
-                                            Ok(())
-                                        } else {
-                                            transport::write_rgb(&rgb)
+                                        let results = [
+                                            ("Matrix", transport::write_all_matrix(&profile.matrix)),
+                                            ("LED", transport::write_led(&profile.led)),
+                                            (
+                                                "RGB",
+                                                if profile.rgb.is_empty() {
+                                                    Ok(())
+                                                } else {
+                                                    transport::write_rgb(&profile.rgb)
+                                                },
+                                            ),
+                                            (
+                                                "Color groups",
+                                                if profile.color_groups.is_empty() {
+                                                    Ok(())
+                                                } else {
+                                                    transport::write_color_groups(&profile.color_groups)
+                                                },
+                                            ),
+                                            (
+                                                "Macro",
+                                                if profile.macro_blob.is_empty() {
+                                                    Ok(())
+                                                } else {
+                                                    transport::write_macro_blob(&profile.macro_blob)
+                                                },
+                                            ),
+                                        ];
+                                        let written = Written {
+                                            matrix: results[0].1.is_ok(),
+                                            led: results[1].1.is_ok(),
+                                            rgb: results[2].1.is_ok(),
+                                            color_groups: results[3].1.is_ok(),
+                                            macro_blob: results[4].1.is_ok(),
                                         };
-                                        match (mat_res, led_res, rgb_res) {
-                                            (Ok(()), Ok(()), Ok(())) => {
-                                                "Flashed selected profile".to_string()
-                                            }
-                                            (Err(e), _, _) => format!("Matrix error: {e}"),
-                                            (_, Err(e), _) => format!("LED error: {e}"),
-                                            (_, _, Err(e)) => format!("RGB error: {e}"),
+                                        if written.any() {
+                                            workspace_bg.update(cx, |ws, cx| {
+                                                if written.led {
+                                                    ws.set_led_block(profile.led.clone());
+                                                }
+                                                if written.matrix {
+                                                    ws.matrix_body = None;
+                                                    ws.matrix_device = None;
+                                                }
+                                                if written.rgb || written.color_groups {
+                                                    ws.rgb_body = None;
+                                                    ws.rgb_device_body = None;
+                                                }
+                                                if written.rgb {
+                                                    ws.fx_rgb_table = None;
+                                                }
+                                                if written.macro_blob {
+                                                    ws.macro_device_blob = None;
+                                                    ws.macros = None;
+                                                    ws.macro_selected = None;
+                                                    ws.macro_renaming = None;
+                                                }
+                                                cx.notify();
+                                            });
+                                        }
+                                        match results
+                                            .iter()
+                                            .find_map(|(label, res)| res.as_ref().err().map(|e| (label, e)))
+                                        {
+                                            Some((label, e)) => format!("{label} error: {e}"),
+                                            None => "Flashed selected profile".to_string(),
                                         }
                                     }
                                 }

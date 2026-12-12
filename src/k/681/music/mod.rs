@@ -135,6 +135,28 @@ struct Shared {
     ring: Mutex<VecDeque<f32>>,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum AudioError {
+    #[error("audio: {0}")]
+    Cpal(#[from] cpal::Error),
+    #[error("input device not found: {0}")]
+    InputDeviceNotFound(String),
+    #[error("output device not found: {0}")]
+    OutputDeviceNotFound(String),
+    #[error("no default input device")]
+    NoDefaultInput,
+    #[error("no default output device")]
+    NoDefaultOutput,
+    #[error("unsupported sample format: {0:?}")]
+    UnsupportedSampleFormat(cpal::SampleFormat),
+    #[error("output sink capture is only supported on Linux and Windows")]
+    UnsupportedPlatform,
+    #[error("output sink capture needs the PipeWire backend")]
+    WrongHost,
+}
+
+pub type AudioResult<T> = Result<T, AudioError>;
+
 const RING_CAP: usize = 1 << 16;
 
 /// Host audio capture feeding mono samples into a ring buffer.
@@ -215,7 +237,7 @@ fn open_cpal_stream(
     device: cpal::Device,
     supported: cpal::SupportedStreamConfig,
     shared: Arc<Shared>,
-) -> Result<(mpsc::Sender<()>, JoinHandle<()>, u32), String> {
+) -> AudioResult<(mpsc::Sender<()>, JoinHandle<()>, u32)> {
     use cpal::traits::{DeviceTrait, StreamTrait};
     let sample_rate = supported.sample_rate();
     let channels = supported.channels() as usize;
@@ -269,9 +291,8 @@ fn open_cpal_stream(
                 None,
             )
         }
-        fmt => return Err(format!("unsupported sample format: {fmt:?}")),
-    }
-    .map_err(|e| e.to_string())?;
+        fmt => return Err(AudioError::UnsupportedSampleFormat(fmt)),
+    }?;
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let handle = std::thread::spawn(move || {
         if let Err(e) = stream.play() {
@@ -285,21 +306,20 @@ fn open_cpal_stream(
 
 impl AudioCapture {
     /// Start capturing from `device_name` (system default when `None`).
-    pub fn start(device_name: Option<&str>) -> Result<Self, String> {
+    pub fn start(device_name: Option<&str>) -> AudioResult<Self> {
         use cpal::traits::{DeviceTrait, HostTrait};
 
         let host = cpal::default_host();
         let device = match device_name {
             Some(name) => host
-                .input_devices()
-                .map_err(|e| e.to_string())?
+                .input_devices()?
                 .find(|d| d.to_string() == name)
-                .ok_or_else(|| format!("input device not found: {name}"))?,
+                .ok_or_else(|| AudioError::InputDeviceNotFound(name.to_string()))?,
             None => host
                 .default_input_device()
-                .ok_or_else(|| "no default input device".to_string())?,
+                .ok_or(AudioError::NoDefaultInput)?,
         };
-        let supported = device.default_input_config().map_err(|e| e.to_string())?;
+        let supported = device.default_input_config()?;
         let shared = Arc::new(Shared {
             ring: Mutex::new(VecDeque::with_capacity(RING_CAP)),
         });
@@ -317,11 +337,11 @@ impl AudioCapture {
     /// Spotify): WASAPI loopback on Windows, monitor capture on Linux
     /// via cpal's PipeWire backend (an input stream on the output
     /// device). `None` captures the default sink.
-    pub fn start_sink(sink: Option<&str>) -> Result<Self, String> {
+    pub fn start_sink(sink: Option<&str>) -> AudioResult<Self> {
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let _ = sink;
-            Err("output sink capture is only supported on Linux and Windows".to_string())
+            Err(AudioError::UnsupportedPlatform)
         }
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
@@ -330,19 +350,18 @@ impl AudioCapture {
             let host = cpal::default_host();
             #[cfg(target_os = "linux")]
             if host.id() != cpal::HostId::PipeWire {
-                return Err("output sink capture needs the PipeWire backend".to_string());
+                return Err(AudioError::WrongHost);
             }
             let device = match sink {
                 Some(name) => host
-                    .output_devices()
-                    .map_err(|e| e.to_string())?
+                    .output_devices()?
                     .find(|d| d.to_string() == name)
-                    .ok_or_else(|| format!("output device not found: {name}"))?,
+                    .ok_or_else(|| AudioError::OutputDeviceNotFound(name.to_string()))?,
                 None => host
                     .default_output_device()
-                    .ok_or_else(|| "no default output device".to_string())?,
+                    .ok_or(AudioError::NoDefaultOutput)?,
             };
-            let supported = device.default_output_config().map_err(|e| e.to_string())?;
+            let supported = device.default_output_config()?;
             let shared = Arc::new(Shared {
                 ring: Mutex::new(VecDeque::with_capacity(RING_CAP)),
             });

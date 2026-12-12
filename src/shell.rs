@@ -126,6 +126,7 @@ impl Render for RootView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.workspace.update(cx, |ws, cx| {
                                     ws.sidebar_open = !ws.sidebar_open;
+                                    ws.save_state();
                                     cx.notify();
                                 });
                             })),
@@ -193,6 +194,8 @@ impl Render for RootView {
                                                 macros: ws.macros.clone(),
                                                 device_blob: ws.macro_device_blob.clone(),
                                                 selected: ws.macro_selected,
+                                                renaming: ws.macro_renaming,
+                                                rename_seq: ws.macro_rename_seq,
                                             },
                                         )
                                         .into_any_element(),
@@ -329,6 +332,8 @@ impl Render for Sidebar {
             .enumerate()
             .filter(|(_, p)| p.device == ws.active_device.model_name())
             .collect();
+        let renaming = ws.profile_renaming;
+        let rename_seq = ws.profile_rename_seq;
 
         let profile_rows =
             gpui::div()
@@ -337,20 +342,60 @@ impl Render for Sidebar {
                 .gap_1()
                 .children(device_profiles.into_iter().map(|(i, p)| {
                     let is_selected = selected_profile == Some(i);
-                    let base = gpui::div()
+                    let editing_this = renaming == Some(i);
+                    let label = if editing_this {
+                        gpui::div().child(ui::InlineRename::new(
+                            format!("profile-rename-{i}-{rename_seq}"),
+                            p.name.clone(),
+                            "Profile name",
+                            self.workspace.clone(),
+                            std::rc::Rc::new(move |ws: &mut Workspace, value: String| {
+                                if !value.trim().is_empty()
+                                    && let Some(profile) = ws.profiles.get_mut(i)
+                                {
+                                    profile.name = value;
+                                    ws.save_profiles();
+                                }
+                                ws.profile_renaming = None;
+                            }) as ui::TextApply,
+                            |ws: &mut Workspace| ws.profile_renaming = None,
+                        ))
+                    } else {
+                        gpui::div().child(p.name.clone())
+                    };
+                    let mut base = gpui::div()
                         .id(SharedString::from(format!("profile-{i}")))
                         .px_2()
                         .py_1()
                         .rounded_sm()
                         .cursor_pointer()
-                        .child(p.name.clone())
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .child(label)
+                        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                             let index = i;
                             this.workspace.update(cx, |ws, cx| {
-                                ws.selected_profile = Some(index);
+                                match ui::row_click(editing_this, event.click_count()) {
+                                    ui::RowClick::Ignore => {}
+                                    ui::RowClick::BeginRename => {
+                                        ws.selected_profile = Some(index);
+                                        ws.profile_renaming = Some(index);
+                                        ws.profile_rename_seq += 1;
+                                        ws.save_state();
+                                    }
+                                    ui::RowClick::Select => {
+                                        ws.selected_profile = Some(index);
+                                        ws.profile_renaming = None;
+                                        ws.save_state();
+                                    }
+                                }
                                 cx.notify();
                             });
                         }));
+                    if !editing_this {
+                        base = base.tooltip(move |_window, cx| {
+                            cx.new(|_| ui::HintTooltip::text("Double-click to rename"))
+                                .into()
+                        });
+                    }
                     if is_selected {
                         base.bg(theme::COLOR_BG_ACTIVE)
                             .text_color(theme::COLOR_TEXT_ACTIVE)
@@ -403,60 +448,91 @@ impl Render for Sidebar {
             .child(
                 gpui::div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
-                    .child(
-                        gpui::div()
-                            .id(SharedString::from("new-profile"))
-                            .px_3()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(theme::COLOR_BG_RAISED)
-                            .cursor_pointer()
-                            .child("+ New")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.workspace.update(cx, |ws, cx| {
-                                    let device = ws.active_device.model_name().to_string();
-                                    ws.profiles.push(Profile {
-                                        name: "New profile".to_string(),
-                                        device,
-                                        led: Vec::new(),
-                                        matrix: Vec::new(),
-                                        rgb: Vec::new(),
-                                    });
-                                    ws.selected_profile = Some(ws.profiles.len() - 1);
-                                    ws.save_profiles();
-                                    cx.notify();
-                                });
-                            })),
-                    )
-                    .child(
-                        gpui::div()
-                            .id(SharedString::from("delete-profile"))
-                            .px_3()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(theme::COLOR_BG_RAISED)
-                            .cursor_pointer()
-                            .child("Delete")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.workspace.update(cx, |ws, cx| {
-                                    if let Some(idx) = ws.selected_profile
-                                        && idx < ws.profiles.len()
-                                    {
-                                        ws.profiles.remove(idx);
-                                        ws.selected_profile = if ws.profiles.is_empty() {
-                                            None
-                                        } else {
-                                            Some(idx.saturating_sub(1))
-                                        };
-                                        ws.save_profiles();
-                                        cx.notify();
-                                    }
-                                });
-                            })),
-                    ),
+                    .child(sidebar_button(
+                        "new-profile",
+                        "+ New",
+                        self.workspace.clone(),
+                        |ws| {
+                            let device = ws.active_device.model_name().to_string();
+                            ws.profiles.push(Profile {
+                                name: "New profile".to_string(),
+                                device,
+                                led: Vec::new(),
+                                matrix: Vec::new(),
+                                rgb: Vec::new(),
+                                color_groups: Vec::new(),
+                                macro_blob: Vec::new(),
+                            });
+                            ws.selected_profile = Some(ws.profiles.len() - 1);
+                            ws.profile_renaming = None;
+                            ws.save_profiles();
+                            ws.save_state();
+                        },
+                    ))
+                    .child(sidebar_button(
+                        "delete-profile",
+                        "Delete",
+                        self.workspace.clone(),
+                        |ws| {
+                            if let Some(idx) = ws.selected_profile
+                                && idx < ws.profiles.len()
+                            {
+                                ws.profiles.remove(idx);
+                                ws.selected_profile = if ws.profiles.is_empty() {
+                                    None
+                                } else {
+                                    Some(idx.saturating_sub(1))
+                                };
+                                ws.profile_renaming = None;
+                                ws.save_profiles();
+                                ws.save_state();
+                            }
+                        },
+                    ))
+                    .child(sidebar_button(
+                        "duplicate-profile",
+                        "Duplicate",
+                        self.workspace.clone(),
+                        |ws| {
+                            if let Some(idx) = ws.selected_profile
+                                && idx < ws.profiles.len()
+                            {
+                                let mut copy = ws.profiles[idx].clone();
+                                copy.name = format!("{} copy", copy.name);
+                                ws.profiles.insert(idx + 1, copy);
+                                ws.selected_profile = Some(idx + 1);
+                                ws.profile_renaming = None;
+                                ws.save_profiles();
+                                ws.save_state();
+                            }
+                        },
+                    )),
             )
     }
+}
+
+fn sidebar_button(
+    id: &str,
+    label: &str,
+    workspace: Entity<Workspace>,
+    apply: impl Fn(&mut Workspace) + 'static,
+) -> impl IntoElement {
+    gpui::div()
+        .id(SharedString::from(id.to_string()))
+        .px_3()
+        .py_1()
+        .rounded_sm()
+        .bg(theme::COLOR_BG_RAISED)
+        .cursor_pointer()
+        .child(label.to_string())
+        .on_click(move |_event, _window, cx| {
+            workspace.update(cx, |ws, cx| {
+                apply(ws);
+                cx.notify();
+            });
+        })
 }
 
 pub(crate) struct TabBar {
@@ -517,6 +593,7 @@ impl Render for TabBar {
                     .on_click(move |_event, window, cx| {
                         workspace.update(cx, |ws, cx| {
                             ws.active_tab = *tab;
+                            ws.save_state();
                             cx.notify();
                         });
                         if (*tab == DeviceTab::Effects || *tab == DeviceTab::Settings)
@@ -586,6 +663,7 @@ impl Render for TabBar {
                                                                     None
                                                                 };
                                                                 ws.macros = Some(defs);
+                                                                ws.macro_renaming = None;
                                                                 cx.notify();
                                                             });
                                                             return;
@@ -649,6 +727,9 @@ fn device_row(
                 workspace.update(cx, |ws, cx| {
                     ws.active_device = device;
                     ws.active_tab = DeviceTab::Preview;
+                    ws.profile_renaming = None;
+                    ws.ensure_selected_profile();
+                    ws.save_state();
                     cx.notify();
                 });
             }

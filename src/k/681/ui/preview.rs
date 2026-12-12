@@ -5,6 +5,7 @@ use crate::k::k681::layout::{CANVAS_H, CANVAS_W, KEYS, KNOB};
 use crate::k::k681::protocol::MUSIC_FRAME_LEN;
 use crate::k::k681::transport;
 use crate::theme;
+use crate::ui;
 use crate::workspace::Workspace;
 use gpui::prelude::*;
 use gpui::{Entity, IntoElement, RenderOnce, SharedString, Styled, Window};
@@ -58,35 +59,6 @@ fn key_label_for_slot(slot: u8) -> String {
         .find(|k| k.slot == slot)
         .map(|k| format!("{} (slot {})", k.label, slot))
         .unwrap_or_else(|| format!("slot {slot}"))
-}
-
-/// Tooltip content: a key's per-layer assignments.
-struct GridTooltip {
-    lines: Vec<String>,
-}
-
-impl Render for GridTooltip {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        gpui::div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p_2()
-            .rounded_sm()
-            .bg(theme::COLOR_BG_INSET)
-            .border_1()
-            .border_color(theme::COLOR_BORDER_RAISED)
-            .children(self.lines.iter().enumerate().map(|(idx, line)| {
-                gpui::div()
-                    .text_xs()
-                    .text_color(if idx == 0 {
-                        theme::COLOR_TEXT_ACTIVE
-                    } else {
-                        theme::COLOR_TEXT
-                    })
-                    .child(line.clone())
-            }))
-    }
 }
 
 pub(crate) fn keyboard_grid(
@@ -209,7 +181,7 @@ pub(crate) fn keyboard_grid(
                     lines.push(format!("{name}: {}", slot_entries[idx]));
                 }
                 let lines = lines.clone();
-                cx.new(|_| GridTooltip { lines }).into()
+                cx.new(|_| ui::HintTooltip::new(lines, true)).into()
             });
         }
         if let Some(workspace) = &workspace {

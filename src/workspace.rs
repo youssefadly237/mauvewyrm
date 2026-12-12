@@ -76,6 +76,25 @@ pub(crate) struct Profile {
     pub(crate) matrix: Vec<u8>,
     #[serde(default)]
     pub(crate) rgb: Vec<u8>,
+    #[serde(default)]
+    pub(crate) color_groups: Vec<u8>,
+    #[serde(default)]
+    pub(crate) macro_blob: Vec<u8>,
+}
+
+/// Persisted app preferences (music + UI), auto-saved on change.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct AppState {
+    pub(crate) music_mode: u8,
+    pub(crate) music_gain_index: u8,
+    pub(crate) music_smoothness: u8,
+    pub(crate) music_color: [u8; 3],
+    pub(crate) music_colorful: bool,
+    pub(crate) music_sink: Option<String>,
+    pub(crate) sidebar_open: bool,
+    pub(crate) active_device: String,
+    pub(crate) active_tab: String,
+    pub(crate) selected_profile: Option<usize>,
 }
 
 pub(crate) struct Workspace {
@@ -84,6 +103,8 @@ pub(crate) struct Workspace {
     pub(crate) sidebar_open: bool,
     pub(crate) profiles: Vec<Profile>,
     pub(crate) selected_profile: Option<usize>,
+    pub(crate) profile_renaming: Option<usize>,
+    pub(crate) profile_rename_seq: u64,
     pub(crate) status: String,
     pub(crate) music_mode: u8,
     pub(crate) music_gain_index: u8,
@@ -120,6 +141,9 @@ pub(crate) struct Workspace {
     pub(crate) macro_device_blob: Option<Vec<u8>>,
     pub(crate) macros: Option<Vec<k::k681::macros::MacroDef>>,
     pub(crate) macro_selected: Option<usize>,
+    pub(crate) macro_renaming: Option<usize>,
+    pub(crate) macro_rename_seq: u64,
+    saved_state_snapshot: Option<AppState>,
     pub(crate) window_handle: Option<gpui::AnyWindowHandle>,
     pub(crate) window_visible: bool,
     pub(crate) quit_requested: bool,
@@ -129,12 +153,15 @@ impl Workspace {
     pub(crate) fn new() -> Self {
         let profiles = Self::load_profiles();
         let selected_profile = if profiles.is_empty() { None } else { Some(0) };
-        Self {
+        let mut workspace = Self {
             active_device: DeviceKind::K681,
             active_tab: DeviceTab::Preview,
             sidebar_open: true,
             profiles,
             selected_profile,
+            profile_renaming: None,
+            profile_rename_seq: 0,
+            saved_state_snapshot: None,
             status: "Idle".to_string(),
             music_mode: 0,
             music_gain_index: k::k681::music::GAIN_DEFAULT_INDEX,
@@ -166,22 +193,124 @@ impl Workspace {
             macro_device_blob: None,
             macros: None,
             macro_selected: None,
+            macro_renaming: None,
+            macro_rename_seq: 0,
             led_last_edit: None,
             fx_rgb_table: None,
             window_handle: None,
             window_visible: true,
             quit_requested: false,
+        };
+        if let Some(state) = Self::load_state() {
+            workspace.apply_state(state);
         }
+        workspace.saved_state_snapshot = Some(workspace.state_snapshot());
+        workspace
     }
 
-    fn profiles_path() -> std::path::PathBuf {
+    fn config_dir() -> std::path::PathBuf {
         let base = std::env::var("XDG_CONFIG_HOME")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| {
                 let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
                 std::path::PathBuf::from(home).join(".config")
             });
-        base.join("mauvewyrm").join("profiles.json")
+        base.join("mauvewyrm")
+    }
+
+    fn profiles_path() -> std::path::PathBuf {
+        Self::config_dir().join("profiles.json")
+    }
+
+    fn state_path() -> std::path::PathBuf {
+        Self::config_dir().join("state.json")
+    }
+
+    fn load_state() -> Option<AppState> {
+        std::fs::read_to_string(Self::state_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    /// Persist music/UI preferences. Called on changes; the file is
+    /// small, so writes stay synchronous and simple. No-ops when the
+    /// persisted fields are unchanged since the last write.
+    pub(crate) fn save_state(&mut self) {
+        let snapshot = self.state_snapshot();
+        if self.saved_state_snapshot.as_ref() == Some(&snapshot) {
+            return;
+        }
+        let path = Self::state_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&snapshot)
+            && std::fs::write(path, json).is_ok()
+        {
+            self.saved_state_snapshot = Some(snapshot);
+        }
+    }
+
+    fn state_snapshot(&self) -> AppState {
+        AppState {
+            music_mode: self.music_mode,
+            music_gain_index: self.music_gain_index,
+            music_smoothness: self.music_smoothness,
+            music_color: self.music_color,
+            music_colorful: self.music_colorful,
+            music_sink: self.music_sink.clone(),
+            sidebar_open: self.sidebar_open,
+            active_device: self.active_device.model_name().to_string(),
+            active_tab: self.active_tab.label().to_string(),
+            selected_profile: self.selected_profile,
+        }
+    }
+
+    fn apply_state(&mut self, state: AppState) {
+        self.music_mode = state
+            .music_mode
+            .min((k::k681::music::engine::MODE_NAMES.len() - 1) as u8);
+        self.music_gain_index = state.music_gain_index.min(k::k681::music::GAIN_MAX_INDEX);
+        self.music_smoothness = state.music_smoothness.clamp(
+            k::k681::music::SMOOTHNESS_MIN,
+            k::k681::music::SMOOTHNESS_MAX,
+        );
+        self.music_color = state.music_color;
+        self.music_colorful = state.music_colorful;
+        self.music_sink = state.music_sink;
+        let sink_stale = self.music_sink.as_ref().is_some_and(|sink| {
+            let sinks = k::k681::music::list_output_sinks();
+            !sinks.is_empty() && !sinks.iter().any(|s| s.name == *sink)
+        });
+        if sink_stale {
+            self.music_sink = None;
+        }
+        self.sidebar_open = state.sidebar_open;
+        if state.active_device == DeviceKind::M725.model_name() {
+            self.active_device = DeviceKind::M725;
+        }
+        self.active_tab = DeviceKind::K681
+            .tabs()
+            .iter()
+            .chain(DeviceKind::M725.tabs())
+            .find(|t| t.label() == state.active_tab)
+            .copied()
+            .unwrap_or(DeviceTab::Preview);
+        if !self.active_device.tabs().contains(&self.active_tab) {
+            self.active_tab = DeviceTab::Preview;
+        }
+        self.selected_profile = state.selected_profile;
+        self.ensure_selected_profile();
+    }
+
+    pub(crate) fn ensure_selected_profile(&mut self) {
+        let device = self.active_device.model_name();
+        let ok = self
+            .selected_profile
+            .is_some_and(|i| self.profiles.get(i).is_some_and(|p| p.device == device));
+        if !ok {
+            self.selected_profile = self.profiles.iter().position(|p| p.device == device);
+        }
     }
 
     fn load_profiles() -> Vec<Profile> {
@@ -195,6 +324,8 @@ impl Workspace {
                     led: Vec::new(),
                     matrix: Vec::new(),
                     rgb: Vec::new(),
+                    color_groups: Vec::new(),
+                    macro_blob: Vec::new(),
                 }]
             })
     }
@@ -248,6 +379,11 @@ impl Workspace {
         if let Some(streamer) = &self.music_streamer {
             streamer.update_config(self.music_config());
         }
+    }
+
+    pub(crate) fn music_config_changed(&mut self) {
+        self.push_music_config();
+        self.save_state();
     }
 
     /// Store a device-read LED block as the working copy, refreshing
@@ -398,6 +534,8 @@ mod tests {
             led: vec![0x5a, 0xa5],
             matrix: vec![1, 2, 3],
             rgb: vec![4, 5, 6],
+            color_groups: vec![7, 8],
+            macro_blob: vec![9],
         };
         let json = serde_json::to_string(&profile).unwrap();
         let decoded: Profile = serde_json::from_str(&json).unwrap();
@@ -406,6 +544,8 @@ mod tests {
         assert_eq!(decoded.led, vec![0x5a, 0xa5]);
         assert_eq!(decoded.matrix, vec![1, 2, 3]);
         assert_eq!(decoded.rgb, vec![4, 5, 6]);
+        assert_eq!(decoded.color_groups, vec![7, 8]);
+        assert_eq!(decoded.macro_blob, vec![9]);
     }
     #[test]
     fn dirty_only_when_edit_differs_from_device() {
