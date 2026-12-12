@@ -245,6 +245,7 @@ pub(crate) fn profiles_group(workspace: Entity<Workspace>) -> impl IntoElement {
 pub(crate) struct SettingsPanelState {
     pub(crate) block: Option<Vec<u8>>,
     pub(crate) device_name: Option<String>,
+    pub(crate) tap_last_value: u8,
 }
 
 pub(crate) fn settings_panel(
@@ -336,6 +337,11 @@ pub(crate) fn settings_panel(
     } else {
         format!("{sensitivity}")
     };
+    let sensitivity_display = if sensitivity == 0 {
+        state.tap_last_value
+    } else {
+        sensitivity
+    };
     let sleep_value = if sleep_code == 0 {
         "Off".to_string()
     } else {
@@ -382,25 +388,19 @@ pub(crate) fn settings_panel(
                     workspace: workspace.clone(),
                     label_width: 210.0,
                     input: Some((
-                        sensitivity,
+                        sensitivity_display,
                         127,
                         std::rc::Rc::new(|ws: &mut Workspace, v: u8| {
-                            ws.edit_led_byte(LED_SENSITIVITY_OFFSET, |_| {
-                                if v == 0 { 0 } else { v.max(10) }
-                            });
+                            ws.edit_tap_sensitivity(|_| if v == 0 { 0 } else { v.max(10) });
                         }) as ui::NumericApply,
                     )),
                     dec: std::rc::Rc::new(|ws: &mut Workspace| {
-                        ws.edit_led_byte(
-                            LED_SENSITIVITY_OFFSET,
-                            |v| {
-                                if v <= 10 { 0 } else { v - 1 }
-                            },
-                        );
+                        ws.edit_tap_sensitivity(|v| if v <= 10 { 0 } else { v - 1 });
                     }) as ui::StepApply,
                     inc: std::rc::Rc::new(|ws: &mut Workspace| {
-                        ws.edit_led_byte(LED_SENSITIVITY_OFFSET, |v| {
-                            if v == 0 { 10 } else { (v + 1).min(127) }
+                        let restore = ws.tap_last_value;
+                        ws.edit_tap_sensitivity(|v| {
+                            if v == 0 { restore } else { (v + 1).min(127) }
                         });
                     }) as ui::StepApply,
                 }))
@@ -409,9 +409,7 @@ pub(crate) fn settings_panel(
                     "Tap mode".to_string(),
                     tap_enabled,
                     workspace.clone(),
-                    |ws| {
-                        ws.edit_led_byte(LED_SENSITIVITY_OFFSET, |v| if v == 0 { 64 } else { 0 });
-                    },
+                    |ws| ws.toggle_tap(),
                 )),
         )
         .child(

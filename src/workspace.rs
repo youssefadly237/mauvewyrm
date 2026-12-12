@@ -2,6 +2,7 @@
 
 use crate::k;
 use crate::k::k681::planar::set_slot_color;
+use crate::k::k681::protocol::{LED_SENSITIVITY_OFFSET, LED_TAP_DEFAULT};
 use crate::m;
 
 /// Pause after the last LED-block edit before the debounced write flushes.
@@ -139,6 +140,7 @@ pub(crate) struct Workspace {
     pub(crate) device_name: Option<String>,
     pub(crate) led_pending: bool,
     pub(crate) fx_rgb_pending: bool,
+    pub(crate) tap_last_value: u8,
     pub(crate) led_last_edit: Option<std::time::Instant>,
     pub(crate) fx_rgb_table: Option<Vec<u8>>,
     pub(crate) matrix_body: Option<Vec<u8>>,
@@ -191,6 +193,7 @@ impl Workspace {
             rgb_device_body: None,
             led_block: None,
             fx_rgb_pending: false,
+            tap_last_value: LED_TAP_DEFAULT,
             device_name: None,
             led_pending: false,
             matrix_body: None,
@@ -454,7 +457,31 @@ impl Workspace {
     pub(crate) fn set_led_block(&mut self, block: Vec<u8>) {
         self.custom_active = k::k681::protocol::led_effect_id(&block)
             == Some(k::k681::protocol::LED_EFFECT_SELF_DEFINE);
+        if let Some(&sensitivity) = block.get(LED_SENSITIVITY_OFFSET)
+            && sensitivity != 0
+        {
+            self.tap_last_value = sensitivity;
+        }
         self.led_block = Some(block);
+    }
+
+    /// Edit the tap sensitivity byte, remembering any non-zero value
+    /// as the one to restore when tap mode is switched back on.
+    pub(crate) fn edit_tap_sensitivity(&mut self, edit: impl Fn(u8) -> u8) {
+        self.edit_led_byte(LED_SENSITIVITY_OFFSET, edit);
+        if let Some(&sensitivity) = self
+            .led_block
+            .as_deref()
+            .and_then(|b| b.get(LED_SENSITIVITY_OFFSET))
+            && sensitivity != 0
+        {
+            self.tap_last_value = sensitivity;
+        }
+    }
+
+    pub(crate) fn toggle_tap(&mut self) {
+        let restore = self.tap_last_value;
+        self.edit_tap_sensitivity(|v| if v == 0 { restore } else { 0 });
     }
 
     /// Edit the current effect's parameters in the working LED block.
@@ -553,12 +580,14 @@ impl Workspace {
     /// Edit one byte of the working LED block and schedule a
     /// debounced write (flushed by the background poll loop).
     pub(crate) fn edit_led_byte(&mut self, offset: usize, edit: impl Fn(u8) -> u8) {
-        if let Some(block) = &mut self.led_block
-            && block.len() > offset
-        {
-            let value = edit(block[offset]);
-            block[offset] = value;
+        let Some(block) = self.led_block.as_mut() else {
+            return;
+        };
+        if block.len() <= offset {
+            return;
         }
+        let value = edit(block[offset]);
+        block[offset] = value;
         self.schedule_led_write();
     }
 
@@ -656,6 +685,25 @@ mod tests {
         assert_eq!(ws.matrix_entry(0, 61), Some([0x03, 2, 0, 1]));
         assert_eq!(ws.matrix_entry(1, 60), Some(k::k681::keymap::EMPTY_ENTRY));
         assert_eq!(ws.matrix_entry(2, 62), Some([0x00, 0x00, 0x00, 0x07]));
+    }
+
+    #[test]
+    fn tap_last_value_remembers_custom_sensitivity() {
+        let mut ws = Workspace::new();
+        let mut block = vec![0u8; 128];
+        block[LED_SENSITIVITY_OFFSET] = 100;
+        ws.set_led_block(block);
+        assert_eq!(ws.tap_last_value, 100);
+        ws.toggle_tap();
+        assert_eq!(
+            ws.led_block.as_ref().map(|b| b[LED_SENSITIVITY_OFFSET]),
+            Some(0)
+        );
+        ws.toggle_tap();
+        assert_eq!(
+            ws.led_block.as_ref().map(|b| b[LED_SENSITIVITY_OFFSET]),
+            Some(100)
+        );
     }
 
     #[test]

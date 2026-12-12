@@ -244,6 +244,7 @@ impl Render for RootView {
                                                 SettingsPanelState {
                                                     block: ws.led_block.clone(),
                                                     device_name: ws.device_name.clone(),
+                                                    tap_last_value: ws.tap_last_value,
                                                 },
                                             ))
                                             .child(profiles_group(self.workspace.clone()))

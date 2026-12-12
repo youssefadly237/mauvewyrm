@@ -317,6 +317,9 @@ pub const LED_DEBOUNCE_OFFSET: usize = 0x03;
 /// Sensitivity / tap value (`body[0x16]`): 0 = tap off, else 10..=127.
 pub const LED_SENSITIVITY_OFFSET: usize = 0x16;
 
+/// Tap value restored when tap mode is switched back on.
+pub const LED_TAP_DEFAULT: u8 = 64;
+
 /// Sleep/autodetect toggle (`body[0x17]`, inverted).
 pub const LED_TOGGLE_OFFSET: usize = 0x17;
 
