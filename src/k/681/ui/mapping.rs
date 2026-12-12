@@ -42,11 +42,13 @@ pub(crate) struct MappingPanelState {
     pub(crate) macro_names: Option<Vec<String>>,
 }
 
-/// Scroll (wheel up/down) and tilt entries carry a repeat count in
-/// byte 2 when byte3 == 0: emitted steps = byte2 + 1. With byte3 != 0
-/// they emit a single step per activation (byte2 ignored). They
-/// fuzzy-match on type+button so the picker stays active (and click
-/// toggles off) at any count.
+/// Scroll/tilt/move entries: byte3 = 0 bursts byte2+1 steps per
+/// activation; byte3 != 0 gates to one step. Only byte2=0xFF burst
+/// entries repeat while held; all other forms fire once per press.
+/// Steps=1 writes the stock gated form; Steps>1 the burst form.
+/// (Buttons arms 1-5 share the dispatch but are excluded here:
+/// their byte2=1 burst emits 1 click, not 2, so the steps formula
+/// would mislabel counts.)
 fn is_scroll_entry(e: &KeyEntry) -> bool {
     e[0] == 0x01 && (e[1] == 0x08 || e[1] == 0x09)
 }
@@ -55,12 +57,23 @@ fn is_tilt_entry(e: &KeyEntry) -> bool {
     e[0] == 0x01 && (e[1] == 0x06 || e[1] == 0x07)
 }
 
+fn is_move_entry(e: &KeyEntry) -> bool {
+    e[0] == 0x01 && (0x0a..=0x0d).contains(&e[1])
+}
+
 fn is_repeating_entry(e: &KeyEntry) -> bool {
-    is_scroll_entry(e) || is_tilt_entry(e)
+    is_scroll_entry(e) || is_tilt_entry(e) || is_move_entry(e)
 }
 
 fn same_repeating(a: &KeyEntry, b: &KeyEntry) -> bool {
     is_repeating_entry(a) && is_repeating_entry(b) && a[1] == b[1]
+}
+
+/// Hold-to-repeat form: byte2=0xFF burst entries repeat whole bursts
+/// back-to-back while held. All other repeating forms (gated,
+/// finite burst, byte3=0xFF) fire once per press.
+fn is_hold_repeat(e: &KeyEntry) -> bool {
+    is_repeating_entry(e) && e[2] == 0xFF && e[3] == 0x00
 }
 
 fn entry_steps(e: &KeyEntry) -> u16 {
@@ -69,7 +82,7 @@ fn entry_steps(e: &KeyEntry) -> u16 {
 
 fn with_steps(mut e: KeyEntry, steps: u16) -> KeyEntry {
     if steps <= 1 {
-        if is_tilt_entry(&e) {
+        if is_tilt_entry(&e) || is_move_entry(&e) {
             e[2] = 0xFF;
             e[3] = 0x32;
         } else {
@@ -102,6 +115,10 @@ pub(crate) fn mouse_icon(code: u32) -> Option<char> {
         0x16 | 0x17 => ui::ICON_CLICK,
         0x19 | 0x1a => ui::ICON_ARROWS_UP_DOWN,
         0x1b | 0x1c => ui::ICON_ARROWS_LEFT_RIGHT,
+        0x1d => ui::ICON_ARROW_LEFT,
+        0x1e => ui::ICON_ARROW_RIGHT,
+        0x1f => ui::ICON_ARROW_UP,
+        0x20 => ui::ICON_ARROW_DOWN,
         _ => return None,
     })
 }
@@ -515,7 +532,45 @@ pub(crate) fn mapping_panel(
             && is_repeating_entry(&e)
         {
             let steps = entry_steps(&e);
-            mouse_content = mouse_content.child(ui::numeric_stepper(ui::NumericStepperParams {
+            let hold_repeat = is_hold_repeat(&e);
+            mouse_content = mouse_content
+                .child(
+                    gpui::div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(ui::button(
+                            "map-repeat-hold".to_string(),
+                            "Hold to repeat".to_string(),
+                            hold_repeat,
+                            workspace.clone(),
+                            move |ws| {
+                                if let Some(mut cur) = ws.matrix_entry(layer_b, s)
+                                    && is_repeating_entry(&cur)
+                                {
+                                    cur[2] = 0xFF;
+                                    cur[3] = 0x00;
+                                    ws.set_matrix_entry(layer_b, s, cur);
+                                }
+                            },
+                        ))
+                        .child(ui::button(
+                            "map-repeat-click".to_string(),
+                            "Per click".to_string(),
+                            !hold_repeat,
+                            workspace.clone(),
+                            move |ws| {
+                                if let Some(cur) = ws.matrix_entry(layer_b, s)
+                                    && is_repeating_entry(&cur)
+                                {
+                                    let next = entry_steps(&cur).min(255);
+                                    ws.set_matrix_entry(layer_b, s, with_steps(cur, next));
+                                }
+                            },
+                        )),
+                )
+                .child(ui::numeric_stepper(ui::NumericStepperParams {
                 id: "map-scroll-steps",
                 label: "Steps",
                 value: format!("{steps}"),
@@ -538,7 +593,13 @@ pub(crate) fn mapping_panel(
                         ws.set_matrix_entry(layer_b, s, with_steps(e, next));
                     }
                 }) as ui::StepApply,
-            }));
+            }))
+            .child(
+                gpui::div()
+                    .text_xs()
+                    .text_color(theme::COLOR_TEXT_MUTED)
+                    .child("Hold to repeat: continuous while held. Per click: one burst per press; Steps sets its size (1 = single step)."),
+            );
         }
         editor = editor.child(ui::group_icon(ui::ICON_MOUSE, "Mouse", mouse_content));
         editor = editor.child(ui::group_icon(

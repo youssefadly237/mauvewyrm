@@ -84,6 +84,28 @@ pub const MOUSE_ACTIONS: &[MouseAction] = &[
         entry: [0x01, 0x06, 0xff, 0x32],
         name: "Tilt right",
     },
+    // Firmware-only cursor-move arms (byte1 10-13); codes continue
+    // the sequence above 0x1c.
+    MouseAction {
+        code: 0x1d,
+        entry: [0x01, 0x0a, 0xff, 0x32],
+        name: "Move left",
+    },
+    MouseAction {
+        code: 0x1e,
+        entry: [0x01, 0x0b, 0xff, 0x32],
+        name: "Move right",
+    },
+    MouseAction {
+        code: 0x1f,
+        entry: [0x01, 0x0c, 0xff, 0x32],
+        name: "Move up",
+    },
+    MouseAction {
+        code: 0x20,
+        entry: [0x01, 0x0d, 0xff, 0x32],
+        name: "Move down",
+    },
 ];
 
 /// Media actions. Entry bytes 2-3 are the little-endian HID consumer
@@ -499,6 +521,10 @@ pub fn entry_label(entry: &KeyEntry) -> String {
                     "Tilt left"
                 };
                 format!("{name} ×{steps}")
+            } else if entry[0] == 0x01 && (0x0a..=0x0d).contains(&entry[1]) {
+                let name =
+                    ["Move left", "Move right", "Move up", "Move down"][(entry[1] - 0x0a) as usize];
+                format!("{name} \u{00d7}{steps}")
             } else if let Some(a) = MOUSE_ACTIONS.iter().find(|a| &a.entry == entry) {
                 a.name.to_string()
             } else if entry[0] == 0x01 && (1..=5).contains(&entry[1]) {
