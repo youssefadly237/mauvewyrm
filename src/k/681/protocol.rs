@@ -308,6 +308,9 @@ pub const LED_EFFECT_ID_OFFSET: usize = 0x0a;
 /// `StartGp` + per-effect offset (`body[0x0B]`).
 pub const LED_START_GP_OFFSET: usize = 0x0b;
 
+/// OS mode (`body[0x00]`): 0 = Windows, 1 = Mac.
+pub const LED_OS_MODE_OFFSET: usize = 0x00;
+
 /// Debounce setting (`body[0x03]`).
 pub const LED_DEBOUNCE_OFFSET: usize = 0x03;
 

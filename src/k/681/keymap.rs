@@ -108,7 +108,7 @@ pub const MOUSE_ACTIONS: &[MouseAction] = &[
     },
 ];
 
-/// Media actions. Entry bytes 2-3 are the little-endian HID consumer
+/// Media actions. Entry bytes 2-3 are the big-endian HID consumer
 /// usage; names follow the standard HID usage meanings.
 pub const MEDIA_ACTIONS: &[MediaAction] = &[
     MediaAction {

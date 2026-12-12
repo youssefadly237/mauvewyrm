@@ -1,15 +1,15 @@
 //! Device status, hardware settings, and profile capture/flash panel.
 
 use crate::k::k681::protocol::{
-    COLOR_GROUP_BODY_LEN, LED_SENSITIVITY_OFFSET, LED_SLEEP_OFFSET, LED_TOGGLE_OFFSET,
-    MACRO_MAX_LEN,
+    COLOR_GROUP_BODY_LEN, LED_OS_MODE_OFFSET, LED_SENSITIVITY_OFFSET, LED_SLEEP_OFFSET,
+    LED_TOGGLE_OFFSET, MACRO_MAX_LEN,
 };
 use crate::k::k681::transport;
 use crate::theme;
 use crate::ui;
 use crate::workspace::Workspace;
 use gpui::prelude::*;
-use gpui::{Entity, IntoElement, SharedString, Styled};
+use gpui::{Entity, IntoElement, SharedString, Styled, px};
 
 struct Written {
     matrix: bool,
@@ -261,6 +261,7 @@ pub(crate) fn settings_panel(
     let sensitivity = byte(LED_SENSITIVITY_OFFSET);
     let sleep_code = byte(LED_SLEEP_OFFSET);
     let autodetect = state.block.is_some() && byte(LED_TOGGLE_OFFSET) == 0;
+    let is_mac = state.block.is_some() && byte(LED_OS_MODE_OFFSET) != 0;
     let tap_enabled = state.block.is_some() && sensitivity != 0;
     let loaded = state.block.is_some();
     let dimmed = if loaded { 1.0 } else { 0.45 };
@@ -454,6 +455,28 @@ pub(crate) fn settings_panel(
                     workspace.clone(),
                     |ws| {
                         ws.edit_led_byte(LED_TOGGLE_OFFSET, |v| if v == 0 { 1 } else { 0 });
+                    },
+                )),
+        )
+        .child(
+            gpui::div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    gpui::div()
+                        .w(px(210.))
+                        .text_sm()
+                        .text_color(theme::COLOR_TEXT_MUTED)
+                        .child(if is_mac { "OS mode: Mac" } else { "OS mode: Windows" }),
+                )
+                .child(ui::button(
+                    "set-osmode".to_string(),
+                    "Mac mode".to_string(),
+                    is_mac,
+                    workspace.clone(),
+                    |ws| {
+                        ws.edit_led_byte(LED_OS_MODE_OFFSET, |v| if v == 0 { 1 } else { 0 });
                     },
                 )),
         )
