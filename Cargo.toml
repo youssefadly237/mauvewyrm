@@ -2,6 +2,12 @@
 name = "mauvewyrm"
 version = "0.1.0"
 edition = "2024"
+authors = ["J. Adly <youssefadly237@gmail.com>"]
+description = "Cross-platform client for the Redragon K681 keyboard: key mapping, macros, RGB/effects and music-reactive lighting"
+license = "MIT"
+repository = "https://forgejo.lan/youssefadly237/mauvewyrm"
+keywords = ["keyboard", "redragon", "rgb", "macros", "lighting"]
+categories = ["gui"]
 
 [dependencies]
 unicode-segmentation = "1"
