@@ -263,7 +263,7 @@ impl Render for RootView {
                                                     .pl_2()
                                                     .pr_10()
                                                     .py_1()
-                                                    .font_family("monospace")
+                                                    .font(ui::mono_font())
                                                     .text_color(theme::COLOR_TEXT_DIM)
                                                     .child(
                                                         gpui::div()

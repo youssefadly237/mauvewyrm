@@ -60,6 +60,25 @@ pub fn section_label(text: &str) -> impl IntoElement {
 /// Embedded icon font family (subset Nerd Font registered in `main`).
 pub const ICON_FONT: &str = "Mauvewyrm Icons";
 
+/// Monospaced font with fallbacks to the mono fonts each OS ships, for
+/// code listings (the raw hex block).
+pub fn mono_font() -> gpui::Font {
+    let mut font = gpui::font("JetBrains Mono");
+    font.fallbacks = Some(gpui::FontFallbacks::from_fonts(
+        [
+            "Consolas",
+            "Menlo",
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+            "Courier New",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
+    ));
+    font
+}
+
 /// Icon glyphs in the embedded subset font.
 pub const ICON_KEYBOARD: char = '\u{f11c}';
 /// Mouse category.
