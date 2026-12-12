@@ -6,13 +6,110 @@ mod tray;
 mod ui;
 mod workspace;
 
+use fs2::FileExt;
 use gpui::prelude::*;
 use gpui::{Bounds, Entity, SharedString, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use shell::RootView;
 use tray::{TRAY_AVAILABLE, create_tray};
 use workspace::Workspace;
 
+/// Directory for per-session runtime files (lock + socket).
+fn runtime_dir() -> std::path::PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+fn instance_lock_path() -> std::path::PathBuf {
+    runtime_dir().join("mauvewyrm.lock")
+}
+
+#[cfg(unix)]
+fn instance_socket_path() -> std::path::PathBuf {
+    runtime_dir().join("mauvewyrm.sock")
+}
+
+enum InstanceLock {
+    /// Lock held; the file must stay alive for the process lifetime
+    /// (the OS releases the flock when the process exits).
+    Acquired(std::fs::File),
+    /// Another instance holds the lock.
+    AlreadyRunning,
+    /// Lock could not be taken for a non-contention reason; the
+    /// caller warns and proceeds unlocked.
+    Unavailable,
+}
+
+/// Try to become the only running instance.
+fn try_acquire_instance_lock(path: &std::path::Path) -> InstanceLock {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) => {
+            eprintln!(
+                "warning: could not open instance lock {}: {e}",
+                path.display()
+            );
+            return InstanceLock::Unavailable;
+        }
+    };
+    match file.try_lock_exclusive() {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            return InstanceLock::AlreadyRunning;
+        }
+        Err(e) => {
+            eprintln!(
+                "warning: could not lock instance file {}: {e}",
+                path.display()
+            );
+            return InstanceLock::Unavailable;
+        }
+    }
+    let _ = file.set_len(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    let _ = writeln!(file, "{}", std::process::id());
+    InstanceLock::Acquired(file)
+}
+
+#[cfg(unix)]
+fn signal_running_instance() {
+    let _ = std::os::unix::net::UnixStream::connect(instance_socket_path());
+}
+
+#[cfg(unix)]
+fn bind_instance_listener() -> Option<std::os::unix::net::UnixListener> {
+    let path = instance_socket_path();
+    let _ = std::fs::remove_file(&path);
+    let listener = std::os::unix::net::UnixListener::bind(path).ok()?;
+    listener.set_nonblocking(true).ok()?;
+    Some(listener)
+}
+
+static INSTANCE_LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
 fn main() {
+    match try_acquire_instance_lock(&instance_lock_path()) {
+        InstanceLock::Acquired(file) => {
+            let _ = INSTANCE_LOCK.set(file);
+        }
+        InstanceLock::AlreadyRunning => {
+            #[cfg(unix)]
+            signal_running_instance();
+            eprintln!("mauvewyrm is already running");
+            return;
+        }
+        InstanceLock::Unavailable => {}
+    }
+    #[cfg(unix)]
+    let instance_listener = bind_instance_listener();
+
     // On Linux the tray needs a running GTK event loop for its
     // AppIndicator D-Bus registration to complete; gpui's loop never
     // pumps GTK, so the tray lives on its own thread (upstream
@@ -108,6 +205,25 @@ fn main() {
                                     cx.notify();
                                 });
                             }
+                        }
+                    }
+                    #[cfg(unix)]
+                    if let Some(listener) = &instance_listener
+                        && let Ok((_stream, _addr)) = listener.accept()
+                    {
+                        let (visible, handle) = workspace_bg
+                            .update(&mut cx, |ws, _cx| (ws.window_visible, ws.window_handle));
+                        if visible {
+                            if let Some(handle) = handle {
+                                let _ = handle.update(&mut cx, |_, window, _| {
+                                    window.activate_window();
+                                });
+                            }
+                        } else {
+                            let workspace_open = workspace_bg.clone();
+                            workspace_bg.update(&mut cx, |_ws, cx| {
+                                open_main_window(cx, workspace_open);
+                            });
                         }
                     }
                     while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
@@ -232,7 +348,7 @@ fn open_main_window(cx: &mut gpui::App, workspace: Entity<Workspace>) {
             let view = cx.new(|cx| RootView::with_workspace(workspace.clone(), cx));
             #[cfg(not(target_os = "linux"))]
             if !TRAY_AVAILABLE.load(std::sync::atomic::Ordering::SeqCst)
-                && let Some(tray) = tray::create_tray()
+                && let Some(tray) = create_tray()
             {
                 TRAY_AVAILABLE.store(true, std::sync::atomic::Ordering::SeqCst);
                 // Keep the tray alive for the app's lifetime.
@@ -271,4 +387,29 @@ fn open_main_window(cx: &mut gpui::App, workspace: Entity<Workspace>) {
         },
     )
     .detach_and_log_err(cx);
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{InstanceLock, try_acquire_instance_lock};
+
+    #[test]
+    fn second_lock_attempt_fails_while_first_is_held() {
+        let path = std::env::temp_dir().join(format!(
+            "mauvewyrm-test-{}-{}.lock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let first = try_acquire_instance_lock(&path);
+        assert!(matches!(first, InstanceLock::Acquired(_)));
+        let second = try_acquire_instance_lock(&path);
+        assert!(matches!(second, InstanceLock::AlreadyRunning));
+        drop(first);
+        let third = try_acquire_instance_lock(&path);
+        assert!(matches!(third, InstanceLock::Acquired(_)));
+        let _ = std::fs::remove_file(&path);
+    }
 }
