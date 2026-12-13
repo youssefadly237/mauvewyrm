@@ -15,11 +15,17 @@ pub(crate) struct KeyboardPreview {
     pub(crate) scale: f32,
     /// Live frame colors (`378` bytes interleaved, empty when none).
     pub(crate) colors: Vec<u8>,
+    /// When present, key clicks register Reaction preview presses.
+    pub(crate) workspace: Option<Entity<Workspace>>,
 }
 
 impl RenderOnce for KeyboardPreview {
     fn render(self, _window: &mut Window, _cx: &mut gpui::App) -> impl IntoElement {
-        keyboard_grid(self.scale, self.colors, GridOptions::default(), None)
+        let mut options = GridOptions::default();
+        if self.workspace.is_some() {
+            options.click = Some(GridClick::PreviewPress);
+        }
+        keyboard_grid(self.scale, self.colors, options, self.workspace.clone())
     }
 }
 
@@ -32,6 +38,8 @@ pub(crate) enum GridClick {
     Rgb,
     /// Mapping slot selection.
     Mapping,
+    /// Register a key press for the Reaction preview effect.
+    PreviewPress,
 }
 
 /// Dot color per layer for remapped-entry indicators.
@@ -190,6 +198,16 @@ pub(crate) fn keyboard_grid(
             key_div = key_div
                 .cursor_pointer()
                 .on_click(move |_event, window, cx| {
+                    if click == Some(GridClick::PreviewPress) {
+                        workspace.update(cx, |ws, cx| {
+                            ws.preview_presses.push((slot_u8, ws.preview_tick));
+                            if ws.preview_presses.len() > 32 {
+                                ws.preview_presses.remove(0);
+                            }
+                            cx.notify();
+                        });
+                        return;
+                    }
                     if click == Some(GridClick::Mapping) {
                         workspace.update(cx, |ws, cx| {
                             ws.mapping_selected = Some(slot_u8);

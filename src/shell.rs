@@ -81,13 +81,22 @@ impl Render for RootView {
             running: ws.music_streamer.as_ref().is_some_and(|s| s.is_running()),
             levels: ws.music_levels,
         };
-        let preview_colors: Vec<u8> = if let Some(frame) = ws.music_preview {
+        let mut preview_colors: Vec<u8> = if let Some(frame) = ws.music_preview {
             frame.to_vec()
-        } else if let Some(body) = &ws.rgb_body {
-            planar_to_interleaved(body)
         } else {
             Vec::new()
         };
+        if preview_colors.is_empty()
+            && let Some(block) = &ws.led_block
+            && k::k681::effects_sim::active(block)
+        {
+            preview_colors = ws.preview_sim.frame().to_vec();
+        }
+        if preview_colors.is_empty()
+            && let Some(body) = &ws.rgb_body
+        {
+            preview_colors = planar_to_interleaved(body);
+        }
 
         let available_w_raw: f32 = window.bounds().size.width.into();
         let sidebar_visible = sidebar_open && available_w_raw >= 640.0;
@@ -168,6 +177,7 @@ impl Render for RootView {
                                                 .child(KeyboardPreview {
                                                     scale,
                                                     colors: preview_colors.clone(),
+                                                    workspace: Some(self.workspace.clone()),
                                                 })
                                                 .into_any_element(),
                                             DeviceKind::M725 => gpui::div()

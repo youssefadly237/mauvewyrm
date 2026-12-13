@@ -361,8 +361,22 @@ pub const LED_SELF_DEFINE_BRIGHTNESS_MASK: u8 = 0x0f;
 /// Effect ids used by the LED block.
 pub const LED_EFFECT_OFF: u8 = 0x00;
 pub const LED_EFFECT_FIXED_ON: u8 = 0x01;
+pub const LED_EFFECT_RESPIRE: u8 = 0x02;
+pub const LED_EFFECT_RAINBOW: u8 = 0x03;
+pub const LED_EFFECT_FLASH_AWAY: u8 = 0x04;
+pub const LED_EFFECT_RAINDROPS: u8 = 0x05;
+pub const LED_EFFECT_RAINBOW_WHEEL: u8 = 0x06;
+pub const LED_EFFECT_RIPPLES_SHINING: u8 = 0x07;
+pub const LED_EFFECT_STARS_TWINKLE: u8 = 0x08;
 pub const LED_EFFECT_SHADOW_DISAPPEAR: u8 = 0x09;
+pub const LED_EFFECT_RETRO_SNAKE: u8 = 0x0a;
 pub const LED_EFFECT_NEON_STREAM: u8 = 0x0b;
+pub const LED_EFFECT_REACTION: u8 = 0x0c;
+pub const LED_EFFECT_SINE_WAVE: u8 = 0x0d;
+pub const LED_EFFECT_RETINUE_SCANNING: u8 = 0x0e;
+pub const LED_EFFECT_ROTATING_WINDMILL: u8 = 0x0f;
+pub const LED_EFFECT_COLORFUL_WATERFALL: u8 = 0x10;
+pub const LED_EFFECT_BLOSSOMING: u8 = 0x11;
 pub const LED_EFFECT_ROTATING_STORM: u8 = 0x12;
 pub const LED_EFFECT_SELF_DEFINE: u8 = 0x15;
 
@@ -393,126 +407,126 @@ pub struct LedEffectInfo {
 /// All selectable effects in UI order (18 standard + custom + off).
 pub const LED_EFFECTS: [LedEffectInfo; 20] = [
     LedEffectInfo {
-        id: 0x01,
+        id: LED_EFFECT_FIXED_ON,
         name: "Fixed on",
         speed: false,
         brightness: true,
         color: true,
     },
     LedEffectInfo {
-        id: 0x02,
+        id: LED_EFFECT_RESPIRE,
         name: "Respire",
         speed: true,
         brightness: true,
         color: true,
     },
     LedEffectInfo {
-        id: 0x03,
+        id: LED_EFFECT_RAINBOW,
         name: "Rainbow",
         speed: true,
         brightness: true,
         color: false,
     },
     LedEffectInfo {
-        id: 0x04,
+        id: LED_EFFECT_FLASH_AWAY,
         name: "Flash away",
         speed: true,
         brightness: true,
         color: true,
     },
     LedEffectInfo {
-        id: 0x05,
+        id: LED_EFFECT_RAINDROPS,
         name: "Raindrops",
         speed: true,
         brightness: true,
         color: true,
     },
     LedEffectInfo {
-        id: 0x06,
+        id: LED_EFFECT_RAINBOW_WHEEL,
         name: "Rainbow wheel",
         speed: true,
         brightness: true,
         color: true,
     },
     LedEffectInfo {
-        id: 0x07,
+        id: LED_EFFECT_RIPPLES_SHINING,
         name: "Ripples shining",
         speed: true,
         brightness: true,
         color: true,
     },
     LedEffectInfo {
-        id: 0x08,
+        id: LED_EFFECT_STARS_TWINKLE,
         name: "Stars twinkle",
         speed: true,
         brightness: true,
         color: true,
     },
     LedEffectInfo {
-        id: 0x09,
+        id: LED_EFFECT_SHADOW_DISAPPEAR,
         name: "Shadow disappear",
         speed: true,
         brightness: true,
         color: true,
     },
     LedEffectInfo {
-        id: 0x0a,
+        id: LED_EFFECT_RETRO_SNAKE,
         name: "Retro snake",
         speed: true,
         brightness: true,
         color: true,
     },
     LedEffectInfo {
-        id: 0x0b,
+        id: LED_EFFECT_NEON_STREAM,
         name: "Neon stream",
         speed: true,
         brightness: true,
         color: true,
     },
     LedEffectInfo {
-        id: 0x0c,
+        id: LED_EFFECT_REACTION,
         name: "Reaction",
         speed: true,
         brightness: true,
         color: true,
     },
     LedEffectInfo {
-        id: 0x0d,
+        id: LED_EFFECT_SINE_WAVE,
         name: "Sine wave",
         speed: true,
         brightness: true,
         color: true,
     },
     LedEffectInfo {
-        id: 0x0e,
+        id: LED_EFFECT_RETINUE_SCANNING,
         name: "Retinue scanning",
         speed: true,
         brightness: true,
         color: true,
     },
     LedEffectInfo {
-        id: 0x0f,
+        id: LED_EFFECT_ROTATING_WINDMILL,
         name: "Rotating windmill",
         speed: true,
         brightness: true,
         color: false,
     },
     LedEffectInfo {
-        id: 0x10,
+        id: LED_EFFECT_COLORFUL_WATERFALL,
         name: "Colorful waterfall",
         speed: true,
         brightness: true,
         color: false,
     },
     LedEffectInfo {
-        id: 0x11,
+        id: LED_EFFECT_BLOSSOMING,
         name: "Blossoming",
         speed: true,
         brightness: true,
         color: false,
     },
     LedEffectInfo {
-        id: 0x12,
+        id: LED_EFFECT_ROTATING_STORM,
         name: "Rotating storm",
         speed: true,
         brightness: true,

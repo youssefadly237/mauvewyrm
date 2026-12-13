@@ -127,6 +127,11 @@ pub(crate) struct Workspace {
     pub(crate) music_streamer: Option<k::k681::music::streamer::MusicStreamer>,
     pub(crate) music_preview: Option<[u8; k::k681::protocol::MUSIC_FRAME_LEN]>,
     pub(crate) music_levels: [u16; k::k681::music::BAND_COUNT],
+    pub(crate) preview_tick: u64,
+    pub(crate) preview_presses: Vec<(u8, u64)>,
+    pub(crate) preview_sim: k::k681::effects_sim::Sim,
+    /// Last Preview advance instant (wall-clock pacing).
+    pub(crate) preview_last: Option<std::time::Instant>,
     pub(crate) rgb_body: Option<Vec<u8>>,
     pub(crate) rgb_selected: Option<u8>,
     pub(crate) rgb_edit: [u8; 3],
@@ -184,6 +189,10 @@ impl Workspace {
             music_streamer: None,
             music_preview: None,
             music_levels: [0; k::k681::music::BAND_COUNT],
+            preview_tick: 0,
+            preview_presses: Vec::new(),
+            preview_sim: k::k681::effects_sim::Sim::new(),
+            preview_last: None,
             rgb_body: None,
             rgb_selected: None,
             rgb_edit: [255, 0, 0],
@@ -401,6 +410,41 @@ impl Workspace {
     pub(crate) fn schedule_fx_rgb_write(&mut self) {
         self.fx_rgb_pending = true;
         self.led_last_edit = Some(std::time::Instant::now());
+    }
+
+    /// Advance the Preview effect simulation by wall-clock elapsed
+    /// time and notify when the Preview tab should redraw.
+    pub(crate) fn advance_preview(&mut self, cx: &mut gpui::Context<Self>) {
+        self.preview_tick = self.preview_tick.wrapping_add(1);
+        if self.active_tab != DeviceTab::Preview {
+            return;
+        }
+        let presses = std::mem::take(&mut self.preview_presses);
+        let notify = !presses.is_empty()
+            || self
+                .led_block
+                .as_deref()
+                .is_some_and(k::k681::effects_sim::animates);
+        if let Some(block) = self.led_block.clone() {
+            let now = std::time::Instant::now();
+            let elapsed_ms = self
+                .preview_last
+                .map(|t| t.elapsed().as_millis() as u32)
+                .unwrap_or(62)
+                .min(500);
+            self.preview_last = Some(now);
+            self.preview_sim.advance(
+                &block,
+                self.fx_rgb_table
+                    .as_deref()
+                    .unwrap_or(&k::k681::transport::FACTORY_RGB),
+                elapsed_ms,
+                &presses,
+            );
+        }
+        if notify && self.music_preview.is_none() {
+            cx.notify();
+        }
     }
 
     pub(crate) fn take_debounced_writes(&mut self) -> Option<DebouncedWrites> {

@@ -2,6 +2,7 @@
 
 use crate::k::k681::protocol::{
     LED_BRIGHTNESS_MAX, LED_COLOR_MAX, LED_CUSTOM_FLAG_OFFSET, LED_EFFECT_ID_OFFSET,
+    LED_EFFECT_RAINBOW_WHEEL, LED_EFFECT_RETINUE_SCANNING, LED_EFFECT_ROTATING_STORM,
     LED_EFFECT_SELF_DEFINE, LED_EFFECTS, LED_SPEED_MAX, LedParams, RGB_RECORD_LEN, led_effect_id,
     led_effect_info, led_params, set_led_params,
 };
@@ -102,6 +103,15 @@ pub(crate) fn effects_panel(
 
     let mut effect_row = gpui::div().flex().flex_wrap().gap_2();
     for info in LED_EFFECTS {
+        // Rainbow wheel, Retinue scanning and Rotating storm
+        // have no compute behind them and stay black, so they
+        // are masked out of the selector.
+        if matches!(
+            info.id,
+            LED_EFFECT_RAINBOW_WHEEL | LED_EFFECT_RETINUE_SCANNING | LED_EFFECT_ROTATING_STORM
+        ) {
+            continue;
+        }
         let workspace_chip = workspace.clone();
         effect_row = effect_row.child(
             gpui::div()

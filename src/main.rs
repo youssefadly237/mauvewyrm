@@ -207,6 +207,9 @@ fn main() {
                             }
                         }
                     }
+                    workspace_bg.update(&mut cx, |ws, cx| {
+                        ws.advance_preview(cx);
+                    });
                     #[cfg(unix)]
                     if let Some(listener) = &instance_listener
                         && let Ok((_stream, _addr)) = listener.accept()
@@ -306,6 +309,25 @@ fn main() {
             }
         });
         task.detach();
+
+        // Fast Preview animation loop: advances the effect sim by
+        // wall-clock elapsed time at display cadence; the slow
+        // poll loop above handles transport and device presence.
+        let workspace_preview = workspace.clone();
+        cx.spawn(move |cx: &mut gpui::AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(16))
+                        .await;
+                    workspace_preview.update(&mut cx, |ws, cx| {
+                        ws.advance_preview(cx);
+                    });
+                }
+            }
+        })
+        .detach();
 
         // Quit when the last window closes only if quitting was
         // requested (or no tray exists to reopen from).

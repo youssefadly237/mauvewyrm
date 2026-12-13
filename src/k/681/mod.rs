@@ -1,5 +1,7 @@
 //! K681 (keyboard) support module.
 
+pub mod effects_sim;
+pub mod fw_tables;
 pub mod keymap;
 pub mod layout;
 pub mod macros;
