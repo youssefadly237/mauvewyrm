@@ -167,9 +167,33 @@ fn main() {
                     tick += 1;
                     if tick.is_multiple_of(32) {
                         let detected = k::k681::transport::detect_k681();
+                        // Drop a cached connection of the other transport
+                        // kind (e.g. dongle cached, cable now plugged in).
+                        let stale = matches!(
+                            (&detected, k::k681::transport::connection_is_dongle()),
+                            (
+                                Some(k::k681::transport::DetectedDevice::Wired(_)),
+                                Some(true),
+                            ) | (
+                                Some(k::k681::transport::DetectedDevice::Dongle(_)),
+                                Some(false),
+                            )
+                        );
+                        if stale {
+                            k::k681::transport::drop_connection();
+                        }
                         workspace_bg.update(&mut cx, |ws, cx| {
-                            if ws.device_name != detected {
-                                ws.device_name = detected;
+                            let name = detected.as_ref().map(|d| d.name().to_string());
+                            if ws.device_name != name {
+                                ws.device_name = name;
+                                if matches!(
+                                    detected,
+                                    Some(k::k681::transport::DetectedDevice::Bluetooth(_))
+                                ) {
+                                    ws.status =
+                                        k::k681::transport::TransportError::BluetoothUnsupported
+                                            .to_string();
+                                }
                                 cx.notify();
                             }
                         });

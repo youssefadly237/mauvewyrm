@@ -11,11 +11,15 @@
 //! executor from the GPUI layer.
 
 use super::protocol::{
-    COLOR_GROUP_BODY_LEN, CONFIG_INTERFACE_NUMBER, Command, DEFAULT_COLOR_GROUP, HDR_COMMAND,
-    HDR_LENGTH_HI, HDR_LENGTH_LO, HDR_PAGE_COUNT, HDR_PAGE_INDEX, HDR_PARAM, HDR_REPORT_ID,
-    HDR_RESERVED, HEADER_LEN, LED_BLOCK_LEN, LED_MARKER, LED_MARKER_OFFSET, MATRIX_LAYER_COUNT,
-    MATRIX_LEN, MUSIC_FRAME_LEN, PACKET_LEN, PAGE_COUNT_ONE, PAGE_INDEX_FIRST, PARAM_NONE,
-    PRODUCT_ID, REPORT_ID, RGB_TABLE_LEN, VENDOR_ID, VENDOR_USAGE_PAGE,
+    BLUETOOTH_PRODUCT_ID, BLUETOOTH5_PRODUCT_ID, COLOR_GROUP_BODY_LEN, CONFIG_INTERFACE_NUMBER,
+    Command, DEFAULT_COLOR_GROUP, DONGLE_CHUNK_LEN, DONGLE_CRC_FLAG, DONGLE_ERROR_BYTE,
+    DONGLE_LEN_MASK, DONGLE_MUSIC_ARG_GROUPED, DONGLE_MUSIC_ARG_SINGLE, DONGLE_MUSIC_CMD,
+    DONGLE_PACKET_LEN, DONGLE_PACKETS_MASK, DONGLE_PRODUCT_ID, DONGLE_REPORT_ID,
+    DONGLE_STREAM_FLAG, DONGLE_USAGE_PAGE, DONGLE_VENDOR_ID, HDR_COMMAND, HDR_LENGTH_HI,
+    HDR_LENGTH_LO, HDR_PAGE_COUNT, HDR_PAGE_INDEX, HDR_PARAM, HDR_REPORT_ID, HDR_RESERVED,
+    HEADER_LEN, LED_BLOCK_LEN, LED_MARKER, LED_MARKER_OFFSET, MATRIX_LAYER_COUNT, MATRIX_LEN,
+    MUSIC_FRAME_LEN, PACKET_LEN, PAGE_COUNT_ONE, PAGE_INDEX_FIRST, PARAM_NONE, PRODUCT_ID,
+    REPORT_ID, RGB_TABLE_LEN, VENDOR_ID, VENDOR_USAGE_PAGE,
 };
 use hidapi::HidApi;
 use std::sync::{Mutex, OnceLock};
@@ -45,6 +49,9 @@ pub enum TransportError {
          echo 'SUBSYSTEM==\"hidraw\", ATTRS{{idVendor}}==\"258a\", \
          ATTRS{{idProduct}}==\"010c\", TAG+=\"uaccess\"' \
          | sudo tee /etc/udev/rules.d/70-mauvewyrm.rules \
+         && echo 'SUBSYSTEM==\"hidraw\", ATTRS{{idVendor}}==\"3554\", \
+         ATTRS{{idProduct}}==\"fa09\", TAG+=\"uaccess\"' \
+         | sudo tee -a /etc/udev/rules.d/70-mauvewyrm.rules \
          && sudo udevadm control --reload-rules && sudo udevadm trigger\n\
          # then replug the keyboard"
     )]
@@ -55,15 +62,57 @@ pub enum TransportError {
     InvalidReport,
     #[error("wrong report length: expected {expected} bytes, got {actual}")]
     WrongLength { expected: usize, actual: usize },
+    /// The operation has no counterpart on the 2.4 GHz dongle transport.
+    #[error("operation not supported over the 2.4 GHz dongle")]
+    UnsupportedOnDongle,
+    /// The keyboard is present over Bluetooth, which cannot be used
+    /// to change settings (firmware limitation).
+    #[error(
+        "Settings can't be changed over Bluetooth due to a firmware \
+         limitation. Switch the keyboard to wired USB or the 2.4 GHz \
+         dongle instead"
+    )]
+    BluetoothUnsupported,
 }
 
 pub type Result<T> = std::result::Result<T, TransportError>;
+
+/// The shared connection: the wired config interface, or the 2.4 GHz
+/// dongle (20-byte packet protocol on its second interface).
+enum Connection {
+    Wired(hidapi::HidDevice),
+    Dongle(hidapi::HidDevice),
+}
 
 /// Whether an enumerated entry sits on the K681 config interface.
 fn is_config_interface(d: &hidapi::DeviceInfo) -> bool {
     d.vendor_id() == VENDOR_ID
         && d.product_id() == PRODUCT_ID
         && (d.interface_number() == CONFIG_INTERFACE_NUMBER || d.usage_page() == VENDOR_USAGE_PAGE)
+}
+
+/// Whether an enumerated entry sits on the dongle config interface.
+fn is_dongle_interface(d: &hidapi::DeviceInfo) -> bool {
+    d.vendor_id() == DONGLE_VENDOR_ID
+        && d.product_id() == DONGLE_PRODUCT_ID
+        && (d.interface_number() == CONFIG_INTERFACE_NUMBER || d.usage_page() == DONGLE_USAGE_PAGE)
+}
+
+/// Whether an enumerated entry sits on the Bluetooth vendor collection
+/// (either the BT3.0 classic or BT5.0 BLE personality).
+fn is_bluetooth_interface(d: &hidapi::DeviceInfo) -> bool {
+    d.vendor_id() == DONGLE_VENDOR_ID
+        && (d.product_id() == BLUETOOTH_PRODUCT_ID || d.product_id() == BLUETOOTH5_PRODUCT_ID)
+        && d.usage_page() == DONGLE_USAGE_PAGE
+}
+
+fn failure_rank(e: &TransportError) -> u8 {
+    match e {
+        TransportError::WrongDevice => 3,
+        TransportError::PermissionDenied => 2,
+        TransportError::NoDevice => 0,
+        _ => 1,
+    }
 }
 
 /// Open the config interface and verify the K681 LED-block signature.
@@ -73,26 +122,50 @@ fn is_config_interface(d: &hidapi::DeviceInfo) -> bool {
 /// feature report (the others fail with "Incorrect function"), so
 /// each candidate is tried in turn. Callers must hold the connection
 /// lock (see [`with_device`]).
-fn open_verified_device() -> Result<hidapi::HidDevice> {
+fn open_verified_device() -> Result<Connection> {
     let api = HidApi::new()?;
     let mut failure = TransportError::NoDevice;
+    let note_failure = |e: TransportError, failure: &mut TransportError| {
+        if failure_rank(&e) > failure_rank(failure) {
+            *failure = e;
+        }
+    };
+    // One open attempt per device path: enumeration repeats a path once
+    // per top-level collection, and re-trying a dead dongle candidate
+    // would burn seconds of read retries each time.
+    let mut tried: std::collections::HashSet<String> = std::collections::HashSet::new();
     for info in api.device_list().filter(|d| is_config_interface(d)) {
-        match open_and_verify(&api, info) {
-            Ok(dev) => return Ok(dev),
-            // A signature mismatch says more than a later collection
-            // refusing the report, so keep it; a permission error
-            // is next most specific.
-            Err(e) => {
-                if !matches!(
-                    failure,
-                    TransportError::WrongDevice | TransportError::PermissionDenied
-                ) {
-                    failure = e;
-                }
-            }
+        if !tried.insert(info.path().to_string_lossy().into_owned()) {
+            continue;
+        }
+        match open_and_verify_wired(&api, info) {
+            Ok(dev) => return Ok(Connection::Wired(dev)),
+            Err(e) => note_failure(e, &mut failure),
         }
     }
+    for info in api.device_list().filter(|d| is_dongle_interface(d)) {
+        if !tried.insert(info.path().to_string_lossy().into_owned()) {
+            continue;
+        }
+        match open_and_verify_dongle(&api, info) {
+            Ok(dev) => return Ok(Connection::Dongle(dev)),
+            Err(e) => note_failure(e, &mut failure),
+        }
+    }
+    if failure_rank(&failure) <= 1 && api.device_list().any(is_bluetooth_interface) {
+        return Err(TransportError::BluetoothUnsupported);
+    }
     Err(failure)
+}
+
+fn open_candidate(api: &HidApi, info: &hidapi::DeviceInfo) -> Result<hidapi::HidDevice> {
+    info.open_device(api).map_err(|e| {
+        if is_permission_error(&e) {
+            TransportError::PermissionDenied
+        } else {
+            e.into()
+        }
+    })
 }
 
 fn is_permission_error(e: &hidapi::HidError) -> bool {
@@ -106,18 +179,12 @@ fn is_permission_error(e: &hidapi::HidError) -> bool {
     }
 }
 
-fn open_and_verify(api: &HidApi, info: &hidapi::DeviceInfo) -> Result<hidapi::HidDevice> {
-    let dev = info.open_device(api).map_err(|e| {
-        if is_permission_error(&e) {
-            TransportError::PermissionDenied
-        } else {
-            e.into()
-        }
-    })?;
+fn open_and_verify_wired(api: &HidApi, info: &hidapi::DeviceInfo) -> Result<hidapi::HidDevice> {
+    let dev = open_candidate(api, info)?;
     // The VID/PID is a generic OEM pairing shared by many keyboards.
     // Verify the K681 LED-block signature before any traffic so writes
     // aimed at a look-alike device are refused instead of corrupting it.
-    let report = feature_exchange_on(
+    let report = wired_feature_exchange(
         &dev,
         Command::Led,
         PARAM_NONE,
@@ -131,16 +198,58 @@ fn open_and_verify(api: &HidApi, info: &hidapi::DeviceInfo) -> Result<hidapi::Hi
     Ok(dev)
 }
 
+/// Quick liveness probe for a dongle candidate: one GetLED request,
+/// succeed if its first response packet arrives promptly. A dongle
+/// whose keyboard is asleep or on another transport never answers.
+fn dongle_probe_present(dev: &hidapi::HidDevice) -> bool {
+    let cmd = Command::Led.dongle_read_byte().unwrap();
+    let request = dongle_packet(cmd, 1, 0, 0, &[]);
+    if dongle_write_packet(dev, &request).is_err() {
+        return false;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_millis(DONGLE_PROBE_BUDGET_MS);
+    while std::time::Instant::now() < deadline {
+        let mut buf = [0u8; DONGLE_PACKET_LEN];
+        match dev.read_timeout(&mut buf, DONGLE_PROBE_SLICE_MS) {
+            Ok(n) if n >= 5 => {
+                if buf[0] == DONGLE_REPORT_ID && buf[1] == cmd {
+                    return true;
+                }
+            }
+            Ok(_) => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn open_and_verify_dongle(api: &HidApi, info: &hidapi::DeviceInfo) -> Result<hidapi::HidDevice> {
+    let dev = open_candidate(api, info)?;
+    if !dongle_probe_present(&dev) {
+        return Err(TransportError::InvalidReport);
+    }
+    let body = dongle_read_body(
+        &dev,
+        Command::Led.dongle_read_byte().unwrap(),
+        0,
+        LED_BLOCK_LEN,
+    )?;
+    if !led_block_valid(&body) {
+        return Err(TransportError::WrongDevice);
+    }
+    Ok(dev)
+}
+
 /// The one shared connection, opened lazily and verified on first use.
-fn connection() -> &'static Mutex<Option<hidapi::HidDevice>> {
-    static CONNECTION: OnceLock<Mutex<Option<hidapi::HidDevice>>> = OnceLock::new();
+fn connection() -> &'static Mutex<Option<Connection>> {
+    static CONNECTION: OnceLock<Mutex<Option<Connection>>> = OnceLock::new();
     CONNECTION.get_or_init(|| Mutex::new(None))
 }
 
 /// Run `f` against the shared device with the connection lock held for the
 /// whole operation, so exchanges never interleave. A failed operation
 /// drops the handle; the next one reopens and re-verifies it.
-fn with_device<T>(f: impl FnOnce(&hidapi::HidDevice) -> Result<T>) -> Result<T> {
+fn with_device<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
     let mut guard = connection()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -157,12 +266,56 @@ fn with_device<T>(f: impl FnOnce(&hidapi::HidDevice) -> Result<T>) -> Result<T> 
     }
 }
 
-/// Cheap presence check (descriptor enumeration only, no HID exchange):
-/// returns the product string when a matching device is attached.
-pub fn detect_k681() -> Option<String> {
+/// Which transport a detected keyboard is reachable over.
+pub enum DetectedDevice {
+    Wired(String),
+    Dongle(String),
+    Bluetooth(String),
+}
+
+impl DetectedDevice {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Wired(name) | Self::Dongle(name) | Self::Bluetooth(name) => name,
+        }
+    }
+}
+
+/// Whether the cached shared connection is the dongle transport.
+pub fn connection_is_dongle() -> Option<bool> {
+    connection()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .map(|conn| matches!(conn, Connection::Dongle(_)))
+}
+
+/// Drop the cached shared connection (reopened on next use).
+pub fn drop_connection() {
+    *connection()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+/// Cheap presence check (descriptor enumeration only, no HID exchange).
+pub fn detect_k681() -> Option<DetectedDevice> {
     let api = HidApi::new().ok()?;
-    let info = api.device_list().find(|d| is_config_interface(d))?;
-    Some(info.product_string().unwrap_or("K681").to_string())
+    if let Some(info) = api.device_list().find(|d| is_config_interface(d)) {
+        return Some(DetectedDevice::Wired(
+            info.product_string().unwrap_or("K681").to_string(),
+        ));
+    }
+    if let Some(info) = api.device_list().find(|d| is_dongle_interface(d)) {
+        return Some(DetectedDevice::Dongle(
+            info.product_string().unwrap_or("K681 dongle").to_string(),
+        ));
+    }
+    let info = api.device_list().find(|d| is_bluetooth_interface(d))?;
+    Some(DetectedDevice::Bluetooth(
+        info.product_string()
+            .unwrap_or("K681 Bluetooth")
+            .to_string(),
+    ))
 }
 
 /// LED block signature check (trailing `5A A5` marker).
@@ -186,6 +339,32 @@ pub fn feature_exchange(
 }
 
 fn feature_exchange_on(
+    conn: &Connection,
+    cmd: Command,
+    param: u8,
+    pages: u8,
+    page: u8,
+    plen: u16,
+) -> Result<Vec<u8>> {
+    match conn {
+        Connection::Wired(dev) => wired_feature_exchange(dev, cmd, param, pages, page, plen),
+        Connection::Dongle(dev) => {
+            let Some(dcmd) = cmd.dongle_read_byte() else {
+                return Err(TransportError::UnsupportedOnDongle);
+            };
+            let arg = if cmd == Command::Macro { page } else { param };
+            let internal = cmd.dongle_body_len(plen as usize);
+            let body = dongle_read_body(dev, dcmd, arg, internal)?;
+            let mut response = vec![0u8; PACKET_LEN];
+            response[HDR_REPORT_ID] = REPORT_ID;
+            let take = body.len().min(plen as usize);
+            response[HEADER_LEN..HEADER_LEN + take].copy_from_slice(&body[..take]);
+            Ok(response)
+        }
+    }
+}
+
+fn wired_feature_exchange(
     dev: &hidapi::HidDevice,
     cmd: Command,
     param: u8,
@@ -216,6 +395,194 @@ fn feature_exchange_on(
     Ok(response)
 }
 
+const DONGLE_PACKET_TIMEOUT_MS: i32 = 1000;
+const DONGLE_PROBE_BUDGET_MS: u64 = 1200;
+const DONGLE_PROBE_SLICE_MS: i32 = 300;
+const DONGLE_DRAIN_LIMIT: usize = 64;
+const DONGLE_READ_BUDGET: Duration = Duration::from_secs(5);
+const DONGLE_READ_ATTEMPTS: usize = 3;
+const DONGLE_WRITE_ATTEMPTS: usize = 6;
+const DONGLE_RESPONSE_REREADS: usize = 19;
+const DONGLE_WRITE_SETTLE_MS: u64 = 15;
+const DONGLE_STREAM_SETTLE_MS: u64 = 2;
+const DONGLE_MACRO_PAGE_MS: u64 = 100;
+
+fn dongle_write_packet(dev: &hidapi::HidDevice, packet: &[u8; DONGLE_PACKET_LEN]) -> Result<()> {
+    if dev.write(packet)? != DONGLE_PACKET_LEN {
+        return Err(TransportError::InvalidReport);
+    }
+    Ok(())
+}
+
+fn dongle_checksum(packet: &[u8; DONGLE_PACKET_LEN]) -> u8 {
+    packet[..DONGLE_PACKET_LEN - 1]
+        .iter()
+        .fold(0u8, |sum, byte| sum.wrapping_add(*byte))
+}
+
+/// One 20-byte dongle packet: report id, cmd, packet count, index,
+/// arg<<4|len, payload, byte-sum checksum in the last byte.
+fn dongle_packet(
+    cmd: u8,
+    packets: u8,
+    index: u8,
+    arg: u8,
+    chunk: &[u8],
+) -> [u8; DONGLE_PACKET_LEN] {
+    let mut packet = [0u8; DONGLE_PACKET_LEN];
+    packet[0] = DONGLE_REPORT_ID;
+    packet[1] = cmd;
+    packet[2] = packets;
+    packet[3] = index;
+    packet[4] = ((arg & DONGLE_LEN_MASK) << 4) | chunk.len() as u8;
+    packet[5..5 + chunk.len()].copy_from_slice(chunk);
+    packet[DONGLE_PACKET_LEN - 1] = dongle_checksum(&packet);
+    packet
+}
+
+enum DongleAck {
+    Ok,
+    Timeout,
+    Crc,
+    ReadErr,
+}
+
+/// Wait for one response packet matching `cmd` (other packets are
+/// reread, as the dongle may deliver stale or unrelated reports).
+fn dongle_wait_ack(dev: &hidapi::HidDevice, cmd: u8) -> DongleAck {
+    for _ in 0..DONGLE_RESPONSE_REREADS {
+        let mut buf = [0u8; DONGLE_PACKET_LEN];
+        match dev.read_timeout(&mut buf, DONGLE_PACKET_TIMEOUT_MS) {
+            Ok(0) => return DongleAck::Timeout,
+            Ok(n) if n >= 5 => {
+                if buf[0] == DONGLE_ERROR_BYTE {
+                    return DongleAck::ReadErr;
+                }
+                if buf[0] != DONGLE_REPORT_ID {
+                    continue;
+                }
+                if buf[2] & DONGLE_CRC_FLAG != 0 {
+                    return DongleAck::Crc;
+                }
+                if buf[1] == cmd {
+                    return DongleAck::Ok;
+                }
+            }
+            _ => continue,
+        }
+    }
+    DongleAck::ReadErr
+}
+
+/// Write a body in 14-byte chunks, waiting for a per-packet ACK unless
+/// the command has the `0x80` streaming bit (then fire-and-forget).
+fn dongle_write_body(dev: &hidapi::HidDevice, cmd: u8, arg: u8, body: &[u8]) -> Result<()> {
+    // An empty body still sends one header-only packet (e.g. clearing
+    // the macro bank), matching the wired path.
+    let packets = body.len().div_ceil(DONGLE_CHUNK_LEN).max(1);
+    if packets > u8::MAX as usize {
+        return Err(TransportError::InvalidReport);
+    }
+    for index in 0..packets {
+        let start = index * DONGLE_CHUNK_LEN;
+        let chunk = &body[start..(start + DONGLE_CHUNK_LEN).min(body.len())];
+        let packet = dongle_packet(cmd, packets as u8, index as u8, arg, chunk);
+        if cmd & DONGLE_STREAM_FLAG != 0 {
+            thread::sleep(Duration::from_millis(DONGLE_STREAM_SETTLE_MS));
+            dongle_write_packet(dev, &packet)?;
+            continue;
+        }
+        let mut sent = false;
+        for _retry in 0..DONGLE_WRITE_ATTEMPTS {
+            thread::sleep(Duration::from_millis(DONGLE_WRITE_SETTLE_MS));
+            dongle_write_packet(dev, &packet)?;
+            match dongle_wait_ack(dev, cmd) {
+                DongleAck::Ok => {
+                    sent = true;
+                    break;
+                }
+                DongleAck::Timeout | DongleAck::Crc => continue,
+                DongleAck::ReadErr => return Err(TransportError::InvalidReport),
+            }
+        }
+        if !sent {
+            return Err(TransportError::InvalidReport);
+        }
+    }
+    Ok(())
+}
+
+/// Discard any already-queued input packets.
+fn dongle_drain(dev: &hidapi::HidDevice) {
+    for _ in 0..DONGLE_DRAIN_LIMIT {
+        let mut buf = [0u8; DONGLE_PACKET_LEN];
+        match dev.read_timeout(&mut buf, 0) {
+            Ok(n) if n > 0 => continue,
+            _ => break,
+        }
+    }
+}
+
+/// Read a body: send one header-only request, then collect response
+/// packets by index until every index has arrived. Retries the request
+/// on timeout, as the dongle link drops packets occasionally.
+fn dongle_read_body(
+    dev: &hidapi::HidDevice,
+    cmd: u8,
+    arg: u8,
+    expected_len: usize,
+) -> Result<Vec<u8>> {
+    for _attempt in 0..DONGLE_READ_ATTEMPTS {
+        dongle_drain(dev);
+        let request = dongle_packet(cmd, 1, 0, arg, &[]);
+        dongle_write_packet(dev, &request)?;
+        let mut body: Vec<u8> = Vec::new();
+        let mut seen = [false; 256];
+        let deadline = std::time::Instant::now() + DONGLE_READ_BUDGET;
+        let mut done = false;
+        while std::time::Instant::now() < deadline {
+            let mut buf = [0u8; DONGLE_PACKET_LEN];
+            let n = dev.read_timeout(&mut buf, DONGLE_PACKET_TIMEOUT_MS)?;
+            if n < 5 {
+                continue;
+            }
+            if buf[0] == DONGLE_ERROR_BYTE {
+                return Err(TransportError::InvalidReport);
+            }
+            if buf[0] != DONGLE_REPORT_ID || buf[1] != cmd {
+                continue;
+            }
+            if buf[2] & DONGLE_CRC_FLAG != 0 {
+                continue;
+            }
+            let index = buf[3] as usize;
+            let packets = (buf[2] & DONGLE_PACKETS_MASK) as usize;
+            if packets == 0 || index >= packets {
+                continue;
+            }
+            let chunk_len = ((buf[4] & DONGLE_LEN_MASK) as usize).min(DONGLE_CHUNK_LEN);
+            let offset = index * DONGLE_CHUNK_LEN;
+            let end = offset + chunk_len;
+            if end > body.len() {
+                body.resize(end, 0);
+            }
+            body[offset..end].copy_from_slice(&buf[5..5 + chunk_len]);
+            seen[index] = true;
+            if seen[..packets].iter().all(|&s| s) {
+                done = true;
+                break;
+            }
+        }
+        if done {
+            if expected_len > 0 {
+                body.truncate(expected_len);
+            }
+            return Ok(body);
+        }
+    }
+    Err(TransportError::InvalidReport)
+}
+
 fn build_write_request(cmd: Command, param: u8, data: &[u8]) -> Vec<u8> {
     build_write_request_paged(cmd, param, PAGE_COUNT_ONE, PAGE_INDEX_FIRST, data)
 }
@@ -237,18 +604,32 @@ fn build_write_request_paged(cmd: Command, param: u8, pages: u8, page: u8, data:
 }
 
 fn write_command(cmd: Command, param: u8, data: &[u8]) -> Result<()> {
-    let request = build_write_request(cmd, param, data);
-    with_device(|dev| {
-        dev.send_feature_report(&request)?;
+    with_device(|conn| write_command_on(conn, cmd, param, data))
+}
 
-        thread::sleep(Duration::from_millis(50));
+fn write_command_on(conn: &Connection, cmd: Command, param: u8, data: &[u8]) -> Result<()> {
+    match conn {
+        Connection::Wired(dev) => {
+            let request = build_write_request(cmd, param, data);
+            dev.send_feature_report(&request)?;
 
-        let mut response = vec![0u8; PACKET_LEN];
-        response[HDR_REPORT_ID] = REPORT_ID;
-        dev.get_feature_report(&mut response)?;
+            thread::sleep(Duration::from_millis(50));
 
-        Ok(())
-    })
+            let mut response = vec![0u8; PACKET_LEN];
+            response[HDR_REPORT_ID] = REPORT_ID;
+            dev.get_feature_report(&mut response)?;
+
+            Ok(())
+        }
+        Connection::Dongle(dev) => {
+            let Some(dcmd) = cmd.dongle_write_byte() else {
+                return Err(TransportError::UnsupportedOnDongle);
+            };
+            let internal = cmd.dongle_body_len(data.len());
+            let take = internal.min(data.len());
+            dongle_write_body(dev, dcmd, param, &data[..take])
+        }
+    }
 }
 
 fn extract_body(report: &[u8], len: usize) -> Result<&[u8]> {
@@ -451,17 +832,77 @@ pub fn write_color_groups(data: &[u8]) -> Result<()> {
     )
 }
 
+/// Max bytes in one grouped dongle music frame.
+const DONGLE_MUSIC_FRAME_MAX: usize = 200;
+
+/// Group a 378-byte music frame into one dongle sparse payload:
+/// concatenated `[R, G, B, count, slot indices...]` records, one per
+/// distinct non-black color in first-appearance order, capped at
+/// [`DONGLE_MUSIC_FRAME_MAX`] bytes (later groups are dropped).
+/// Black slots are omitted; unstated slots render black.
+fn dongle_music_payload(frame: &[u8]) -> Vec<u8> {
+    let mut groups: Vec<Vec<u8>> = Vec::new();
+    for slot in 0..MUSIC_FRAME_LEN / 3 {
+        let color = &frame[slot * 3..slot * 3 + 3];
+        if *color == [0, 0, 0] {
+            continue;
+        }
+        match groups.iter_mut().find(|p| p[..3] == *color) {
+            Some(payload) => {
+                payload[3] += 1;
+                payload.push(slot as u8);
+            }
+            None => {
+                let mut payload = Vec::with_capacity(4 + MUSIC_FRAME_LEN / 3);
+                payload.extend_from_slice(color);
+                payload.push(1);
+                payload.push(slot as u8);
+                groups.push(payload);
+            }
+        }
+    }
+    let mut payload = Vec::new();
+    for group in groups {
+        if payload.len() + group.len() > DONGLE_MUSIC_FRAME_MAX {
+            break;
+        }
+        payload.extend_from_slice(&group);
+    }
+    payload
+}
+
+fn write_music_frame_on(conn: &Connection, data: &[u8]) -> Result<()> {
+    match conn {
+        Connection::Dongle(dev) => {
+            let payload = dongle_music_payload(data);
+            if payload.is_empty() {
+                // All-black frame: one ARG2 zero fill turns everything off.
+                dongle_write_body(dev, DONGLE_MUSIC_CMD, DONGLE_MUSIC_ARG_SINGLE, &[0, 0, 0])
+            } else {
+                dongle_write_body(dev, DONGLE_MUSIC_CMD, DONGLE_MUSIC_ARG_GROUPED, &payload)
+            }
+        }
+        Connection::Wired(_) => write_command_on(conn, Command::ScreenParam, PARAM_NONE, data),
+    }
+}
+
 /// Write one music color frame (`0x08`): one RGB triplet per key slot.
 pub fn write_music_frame(data: &[u8]) -> Result<()> {
-    write_body(Command::ScreenParam, PARAM_NONE, data, MUSIC_FRAME_LEN)
+    if data.len() != MUSIC_FRAME_LEN {
+        return Err(TransportError::WrongLength {
+            expected: MUSIC_FRAME_LEN,
+            actual: data.len(),
+        });
+    }
+    with_device(|conn| write_music_frame_on(conn, data))
 }
 
 const MACRO_PAGE_LEN: usize = 512;
 
 /// Read one 512-byte macro page over an already-open device.
-fn read_macro_page(dev: &hidapi::HidDevice, page: u8, pages: u8) -> Result<Vec<u8>> {
+fn read_macro_page(conn: &Connection, page: u8, pages: u8) -> Result<Vec<u8>> {
     let report = feature_exchange_on(
-        dev,
+        conn,
         Command::Macro,
         PARAM_NONE,
         pages,
@@ -478,11 +919,12 @@ pub fn read_macro_blob() -> Result<Vec<u8>> {
     with_device(read_macro_blob_on)
 }
 
-fn read_macro_blob_on(dev: &hidapi::HidDevice) -> Result<Vec<u8>> {
+fn read_macro_blob_on(conn: &Connection) -> Result<Vec<u8>> {
     // Probe page 0 first; its header pairs give the true blob length.
+    // (On the dongle, `feature_exchange_on` pages by arg = page index.)
     // If the probe itself fails (firmware may reject a placeholder page
     // count), fall back to reading the 0x1000-byte default size.
-    if let Ok(first) = read_macro_page(dev, 0, 1) {
+    if let Ok(first) = read_macro_page(conn, 0, 1) {
         let total = super::macros::blob_len(&first).min(super::protocol::MACRO_MAX_LEN);
         if total <= MACRO_PAGE_LEN {
             return Ok(first[..total].to_vec());
@@ -490,7 +932,7 @@ fn read_macro_blob_on(dev: &hidapi::HidDevice) -> Result<Vec<u8>> {
         let pages = total.div_ceil(MACRO_PAGE_LEN) as u8;
         let mut blob = first;
         for page in 1..pages {
-            let chunk = read_macro_page(dev, page, pages)?;
+            let chunk = read_macro_page(conn, page, pages)?;
             let take = (total - blob.len()).min(MACRO_PAGE_LEN);
             blob.extend_from_slice(&chunk[..take]);
         }
@@ -499,7 +941,7 @@ fn read_macro_blob_on(dev: &hidapi::HidDevice) -> Result<Vec<u8>> {
     }
     let mut blob = Vec::with_capacity(0x1000);
     for page in 0..8u8 {
-        blob.extend_from_slice(&read_macro_page(dev, page, 8)?);
+        blob.extend_from_slice(&read_macro_page(conn, page, 8)?);
     }
     let total = super::macros::blob_len(&blob).min(0x1000);
     blob.truncate(total);
@@ -511,7 +953,7 @@ pub fn write_macro_blob(data: &[u8]) -> Result<()> {
     with_device(|dev| write_macro_blob_on(dev, data))
 }
 
-fn write_macro_blob_on(dev: &hidapi::HidDevice, data: &[u8]) -> Result<()> {
+fn write_macro_blob_on(conn: &Connection, data: &[u8]) -> Result<()> {
     let pages = if data.is_empty() {
         1
     } else {
@@ -525,12 +967,26 @@ fn write_macro_blob_on(dev: &hidapi::HidDevice, data: &[u8]) -> Result<()> {
         } else {
             &[][..]
         };
-        let request = build_write_request_paged(Command::Macro, PARAM_NONE, pages, page, chunk);
-        dev.send_feature_report(&request)?;
-        thread::sleep(Duration::from_millis(50));
-        let mut response = vec![0u8; PACKET_LEN];
-        response[HDR_REPORT_ID] = REPORT_ID;
-        dev.get_feature_report(&mut response)?;
+        match conn {
+            Connection::Wired(dev) => {
+                let request =
+                    build_write_request_paged(Command::Macro, PARAM_NONE, pages, page, chunk);
+                dev.send_feature_report(&request)?;
+                thread::sleep(Duration::from_millis(50));
+                let mut response = vec![0u8; PACKET_LEN];
+                response[HDR_REPORT_ID] = REPORT_ID;
+                dev.get_feature_report(&mut response)?;
+            }
+            Connection::Dongle(dev) => {
+                dongle_write_body(
+                    dev,
+                    Command::Macro.dongle_write_byte().unwrap(),
+                    page,
+                    chunk,
+                )?;
+                thread::sleep(Duration::from_millis(DONGLE_MACRO_PAGE_MS));
+            }
+        }
     }
     Ok(())
 }
@@ -559,9 +1015,12 @@ impl MusicWriter {
             });
         }
         let request = build_write_request(Command::ScreenParam, PARAM_NONE, data);
-        with_device(|dev| {
-            dev.send_feature_report(&request)?;
-            Ok(())
+        with_device(|conn| match conn {
+            Connection::Wired(dev) => {
+                dev.send_feature_report(&request)?;
+                Ok(())
+            }
+            Connection::Dongle(_) => write_music_frame_on(conn, data),
         })
     }
 }
@@ -583,13 +1042,15 @@ pub fn reset_to_factory() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::protocol::Command;
     use super::super::protocol::{
         LED_BLOCK_LEN, LED_EFFECT_ID_OFFSET, LED_EFFECT_SELF_DEFINE, LED_MARKER, LED_MARKER_OFFSET,
         MUSIC_FRAME_LEN, SELF_DEFINE_LED,
     };
     use super::{
-        COLOR_GROUP_BODY_LEN, MATRIX_LEN, TransportError, is_permission_error, led_block_valid,
-        write_all_matrix, write_color_groups, write_music_frame,
+        COLOR_GROUP_BODY_LEN, MATRIX_LEN, TransportError, dongle_music_payload, dongle_packet,
+        is_permission_error, led_block_valid, write_all_matrix, write_color_groups,
+        write_music_frame,
     };
 
     #[test]
@@ -610,6 +1071,93 @@ mod tests {
             message: "HidD_SetFeature: Incorrect function".into(),
         };
         assert!(!is_permission_error(&other));
+    }
+
+    #[test]
+    fn dongle_read_request_packet_layout() {
+        // GetLED request: header-only packet, byte-sum checksum.
+        let pkt = dongle_packet(0x44, 1, 0, 0, &[]);
+        let mut expected = [0u8; 20];
+        expected[0] = 0x13;
+        expected[1] = 0x44;
+        expected[2] = 1;
+        expected[19] = 0x58;
+        assert_eq!(pkt, expected);
+    }
+
+    #[test]
+    fn dongle_music_fill_packet_layout() {
+        // ARG 2 solid-fill packet: cmd 0x88, arg 2, 3 data bytes.
+        let pkt = dongle_packet(0x88, 1, 0, 2, &[255, 0, 0]);
+        assert_eq!(&pkt[..6], &[0x13, 0x88, 0x01, 0x00, 0x23, 0xff]);
+        assert_eq!(pkt[19], 0xbe);
+    }
+
+    #[test]
+    fn dongle_body_lengths_trim_wired_tails() {
+        assert_eq!(Command::Matrix.dongle_body_len(512), 504);
+        assert_eq!(Command::ColorGroup.dongle_body_len(384), 378);
+        assert_eq!(Command::RgbTable.dongle_body_len(512), 490);
+        assert_eq!(Command::Led.dongle_body_len(128), 128);
+        assert_eq!(Command::Macro.dongle_body_len(512), 512);
+        assert_eq!(Command::Matrix.dongle_write_byte(), Some(0x01));
+        assert_eq!(Command::Matrix.dongle_read_byte(), Some(0x41));
+        assert_eq!(Command::ColorGroup.dongle_read_byte(), Some(0x42));
+        assert_eq!(Command::RgbTable.dongle_read_byte(), Some(0x49));
+        assert_eq!(Command::ScreenParam.dongle_write_byte(), None);
+    }
+
+    #[test]
+    fn dongle_music_groups_by_color() {
+        let mut frame = [0u8; MUSIC_FRAME_LEN];
+        for slot in 0..63 {
+            frame[slot * 3] = 255;
+        }
+        for slot in 63..126 {
+            frame[slot * 3 + 1] = 255;
+        }
+        let payload = dongle_music_payload(&frame);
+        assert_eq!(payload.len(), 2 * (4 + 63));
+        assert_eq!(&payload[..4], &[255, 0, 0, 63]);
+        assert_eq!(payload[4], 0);
+        assert_eq!(payload[66], 62);
+        assert_eq!(&payload[67..71], &[0, 255, 0, 63]);
+        assert_eq!(payload[71], 63);
+        assert_eq!(payload[133], 125);
+    }
+
+    #[test]
+    fn dongle_music_skips_black_slots() {
+        let mut frame = [0u8; MUSIC_FRAME_LEN];
+        frame[0] = 200;
+        let payload = dongle_music_payload(&frame);
+        assert_eq!(&payload[..4], &[200, 0, 0, 1]);
+        assert_eq!(payload[4], 0);
+        assert!(dongle_music_payload(&[0u8; MUSIC_FRAME_LEN]).is_empty());
+    }
+
+    #[test]
+    fn dongle_music_solid_frame_is_one_group() {
+        let frame = [7u8; MUSIC_FRAME_LEN];
+        let payload = dongle_music_payload(&frame);
+        assert_eq!(payload.len(), 4 + 126);
+        assert_eq!(&payload[..4], &[7, 7, 7, 126]);
+        assert_eq!(payload[4], 0);
+        assert_eq!(payload[129], 125);
+    }
+
+    #[test]
+    fn dongle_music_payload_caps_at_200_bytes() {
+        // 126 distinct singleton colors: records are 5 bytes each, so
+        // only 40 fit under the 200-byte cap.
+        let mut frame = [0u8; MUSIC_FRAME_LEN];
+        for slot in 0..126u8 {
+            frame[slot as usize * 3] = slot;
+            frame[slot as usize * 3 + 1] = slot;
+            frame[slot as usize * 3 + 2] = slot;
+        }
+        let payload = dongle_music_payload(&frame);
+        assert_eq!(payload.len(), 200);
     }
 
     #[test]

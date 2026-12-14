@@ -15,17 +15,17 @@ because I don't own it, but contributions are welcome
 > issues resulting from its use.
 
 > [!NOTE]
-> The previous warning said use at your own risk, and yes it is true, you use
-> it at your own risk, there is nothing I can do, but I take caution around
+> The previous warning said use at your own risk, and yes it is true, you use it
+> at your own risk, there is nothing I can do, but I take caution around
 > bricking other close VID/PID, and I use it on my own hardware and it is
 > smooth, so it is more of a routine warning than the app being broken
 
 > [!NOTE]
 > Parts of this project were generated or assisted by AI tools, in un-orthodox
 > way, dw I will be cleaning them later, I am just iterating fast rn, so I may
-> force push, and refactor the code heavily. More docs and guides will be
-> available later too. (my definition of un-orthodox is a bit different, it is
-> already clean for most eyes)
+> refactor the code heavily. More docs and guides will be available later too.
+> (my definition of un-orthodox is a bit different, it is already clean for most
+> eyes)
 
 ## Installation
 
@@ -67,6 +67,9 @@ udev rule for the keyboard, then replug it:
 printf '%s\n' 'KERNEL=="hidraw*", SUBSYSTEM=="hidraw", '\
 'ATTRS{idVendor}=="258a", ATTRS{idProduct}=="010c", TAG+="uaccess"' \
   | sudo tee /etc/udev/rules.d/70-mauvewyrm.rules
+printf '%s\n' 'KERNEL=="hidraw*", SUBSYSTEM=="hidraw", '\
+'ATTRS{idVendor}=="3554", ATTRS{idProduct}=="fa09", TAG+="uaccess"' \
+  | sudo tee -a /etc/udev/rules.d/70-mauvewyrm.rules
 sudo udevadm control --reload-rules
 sudo udevadm trigger
 ```
@@ -93,8 +96,9 @@ Currently supported:
 - Games & performance mode (RAM, CPU usage coming later)
 - Device settings
 - Profiles (a bit rough rn needs cleaning + persistence)
+- Wired and 2.4G connections
 
-RE is done on wired, but 2.4G and Bluetooth are not explored yet.
+Bluetooth does not work due to a firmware limitation
 
 ### M725 (not yet)
 

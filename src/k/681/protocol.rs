@@ -23,6 +23,13 @@
 //!
 //! **Do not confuse the command byte `0x06` with the HID report id
 //! [`REPORT_ID`] (also 6).** Every command is carried inside report 6.
+//!
+//! On the 2.4 GHz dongle the same bodies travel in 20-byte packets
+//! (report 19): Matrix write `0x01`/read `0x41` (arg = layer), Macro
+//! `0x03`/`0x43` (arg = 512-byte page), Led `0x04`/`0x44`, ColorGroup
+//! `0x02`/`0x42`, RgbTable `0x09`/`0x49`. Music frames go as cmd `0x88`
+//! sparse per-key packets (arg 1 grouped keys, arg 2 single key), not
+//! full frames.
 
 // ---------------------------------------------------------------------------
 // Device identity
@@ -39,6 +46,63 @@ pub const CONFIG_INTERFACE_NUMBER: i32 = 1;
 
 /// HID usage page of the config interface.
 pub const VENDOR_USAGE_PAGE: u16 = 0xff00;
+
+/// USB vendor id of the 2.4 GHz dongle.
+pub const DONGLE_VENDOR_ID: u16 = 0x3554;
+
+/// USB product id of the 2.4 GHz dongle.
+pub const DONGLE_PRODUCT_ID: u16 = 0xfa09;
+
+/// HID usage page of the dongle config interface.
+pub const DONGLE_USAGE_PAGE: u16 = 0xff02;
+
+/// Product id of the keyboard's Bluetooth 3.0 (classic HIDP) interface.
+pub const BLUETOOTH_PRODUCT_ID: u16 = 0xfa08;
+
+/// Product id of the keyboard's Bluetooth 5.0 (BLE) interface.
+pub const BLUETOOTH5_PRODUCT_ID: u16 = 0xfa07;
+
+/// Report id of the dongle config packets.
+pub const DONGLE_REPORT_ID: u8 = 0x13;
+
+/// Total dongle packet size in bytes, including the report id.
+pub const DONGLE_PACKET_LEN: usize = 20;
+
+/// Payload bytes carried by one dongle packet.
+pub const DONGLE_CHUNK_LEN: usize = 14;
+
+/// Music streaming command on the dongle (type 8 + streaming bit).
+pub const DONGLE_MUSIC_CMD: u8 = 0x88;
+
+/// Music packet arg for grouped per-key updates.
+pub const DONGLE_MUSIC_ARG_GROUPED: u8 = 1;
+
+/// Music packet arg for a single-key / solid-fill color (3-byte payload).
+pub const DONGLE_MUSIC_ARG_SINGLE: u8 = 2;
+
+/// Length nibble mask in a dongle packet's arg/len byte.
+pub const DONGLE_LEN_MASK: u8 = 0x0f;
+
+/// Packet-count mask (low 7 bits of the packets byte).
+pub const DONGLE_PACKETS_MASK: u8 = 0x7f;
+
+/// CRC-error flag (top bit of a response packet's count byte).
+pub const DONGLE_CRC_FLAG: u8 = 0x80;
+
+/// Streaming bit on write commands (no per-packet ACK).
+pub const DONGLE_STREAM_FLAG: u8 = 0x80;
+
+/// Response byte 0 value signalling a read error / plug-out.
+pub const DONGLE_ERROR_BYTE: u8 = 0xff;
+
+/// Dongle matrix body length (126 entries x 4 bytes).
+pub const DONGLE_MATRIX_BODY_LEN: usize = 504;
+
+/// Dongle color-group body length (3 planes x 126 bytes).
+pub const DONGLE_COLOR_BODY_LEN: usize = 378;
+
+/// Dongle RGB table body length (7-byte header + 23 records x 21 bytes).
+pub const DONGLE_RGB_BODY_LEN: usize = 490;
 
 // ---------------------------------------------------------------------------
 // Feature-report framing
@@ -86,17 +150,21 @@ pub const PASSWORD_READ: u8 = 0x82;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     /// `0x03`: key matrix, one 512-byte layer per transfer.
+    /// Dongle: write `0x01`, read `0x41`, arg = layer.
     Matrix,
     /// `0x04`: 128-byte LED/effect configuration block.
+    /// Dongle: `0x04`/`0x44`.
     Led,
-    /// `0x05`: macro bank.
+    /// `0x05`: macro bank. Dongle: `0x03`/`0x43`, arg = 512-byte page.
     Macro,
     /// `0x06`: per-key color table (three color planes).
+    /// Dongle: `0x02`/`0x42`.
     ColorGroup,
     /// `0x08`: 7-byte screen parameter write, or a music color frame
-    /// ([`MUSIC_FRAME_LEN`] bytes).
+    /// ([`MUSIC_FRAME_LEN`] bytes). Dongle music uses cmd `0x88` sparse
+    /// packets instead of full frames.
     ScreenParam,
-    /// `0x0A`: light-bar RGB table.
+    /// `0x0A`: light-bar RGB table. Dongle: `0x09`/`0x49`.
     RgbTable,
     /// `0x0B`: screen/GIF parameter.
     ScreenGif,
@@ -128,6 +196,38 @@ impl Command {
     /// Command byte for a device-to-host read.
     pub const fn read_byte(self) -> u8 {
         self.write_byte() | READ_FLAG
+    }
+
+    /// Write command byte on the 2.4 GHz dongle, if the command has one.
+    pub const fn dongle_write_byte(self) -> Option<u8> {
+        match self {
+            Self::Matrix => Some(0x01),
+            Self::Led => Some(0x04),
+            Self::Macro => Some(0x03),
+            Self::ColorGroup => Some(0x02),
+            Self::RgbTable => Some(0x09),
+            _ => None,
+        }
+    }
+
+    /// Read command byte on the 2.4 GHz dongle (write byte + `0x40`).
+    pub const fn dongle_read_byte(self) -> Option<u8> {
+        match self.dongle_write_byte() {
+            Some(byte) => Some(byte | 0x40),
+            None => None,
+        }
+    }
+
+    /// Body length carried over the dongle for a wired body of
+    /// `wired_len` bytes (shorter bodies omit their zero tail:
+    /// matrix 512 -> 504, color table 384 -> 378, RGB table 512 -> 490).
+    pub const fn dongle_body_len(self, wired_len: usize) -> usize {
+        match self {
+            Self::Matrix => DONGLE_MATRIX_BODY_LEN,
+            Self::ColorGroup => DONGLE_COLOR_BODY_LEN,
+            Self::RgbTable => DONGLE_RGB_BODY_LEN,
+            _ => wired_len,
+        }
     }
 }
 
