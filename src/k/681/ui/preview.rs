@@ -200,9 +200,17 @@ pub(crate) fn keyboard_grid(
                 .on_click(move |_event, window, cx| {
                     if click == Some(GridClick::PreviewPress) {
                         workspace.update(cx, |ws, cx| {
-                            ws.preview_presses.push((slot_u8, ws.preview_tick));
-                            if ws.preview_presses.len() > 32 {
-                                ws.preview_presses.remove(0);
+                            if ws.active_tab == crate::workspace::DeviceTab::ReflexTap {
+                                if ws.reflex_game.is_active() {
+                                    ws.reflex_click(slot_u8);
+                                } else {
+                                    ws.toggle_game_custom_slot(slot_u8);
+                                }
+                            } else {
+                                ws.preview_presses.push((slot_u8, ws.preview_tick));
+                                if ws.preview_presses.len() > 32 {
+                                    ws.preview_presses.remove(0);
+                                }
                             }
                             cx.notify();
                         });

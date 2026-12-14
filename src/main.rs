@@ -1,5 +1,7 @@
+mod beep;
 mod k;
 mod m;
+mod reflex_game;
 mod shell;
 mod theme;
 mod tray;

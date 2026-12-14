@@ -93,7 +93,9 @@ Currently supported:
 - Key mapping
 - Macros
 - Music-reactive lighting
-- Games & performance mode (RAM, CPU usage coming later)
+- Games & performance mode
+  - Reflex Tap [showcase](https://www.youtube.com/watch?v=ZxGxafmAC5Y)
+  - more coming soon
 - Device settings
 - Profiles (a bit rough rn needs cleaning + persistence)
 - Wired and 2.4G connections

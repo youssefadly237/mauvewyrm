@@ -7,6 +7,7 @@ use crate::k::k681::ui::macros::{MacrosPanelState, macros_panel};
 use crate::k::k681::ui::mapping::{MappingPanelState, mapping_panel};
 use crate::k::k681::ui::music::{MusicPanelState, music_panel};
 use crate::k::k681::ui::preview::KeyboardPreview;
+use crate::k::k681::ui::reflex::{ReflexPanelState, reflex_panel};
 use crate::k::k681::ui::rgb::{RgbPanelState, rgb_panel};
 use crate::k::k681::ui::settings::{SettingsPanelState, profiles_group, settings_panel};
 use crate::m;
@@ -15,6 +16,9 @@ use crate::ui;
 use crate::workspace::{DeviceKind, DeviceTab, Profile, Workspace};
 use gpui::prelude::*;
 use gpui::{Context, Entity, IntoElement, Render, SharedString, Styled, Window, px};
+
+/// Dim blue tint for region keys while picking a game region.
+const REGION_HIGHLIGHT: [u8; 3] = [35, 45, 80];
 
 pub(crate) struct RootView {
     pub(crate) workspace: Entity<Workspace>,
@@ -88,11 +92,23 @@ impl Render for RootView {
             running: ws.music_streamer.as_ref().is_some_and(|s| s.is_running()),
             levels: ws.music_levels,
         };
-        let mut preview_colors: Vec<u8> = if let Some(frame) = ws.music_preview {
-            frame.to_vec()
-        } else {
-            Vec::new()
-        };
+        let mut preview_colors: Vec<u8> =
+            if active_tab == DeviceTab::ReflexTap && ws.reflex_game.is_active() {
+                ws.reflex_game.frame()
+            } else if let Some(frame) = ws.music_preview {
+                frame.to_vec()
+            } else {
+                Vec::new()
+            };
+        if active_tab == DeviceTab::ReflexTap && !ws.reflex_game.is_active() {
+            preview_colors = vec![0u8; k::k681::protocol::MUSIC_FRAME_LEN];
+            for slot in ws.game_region_slots() {
+                let s = slot as usize;
+                if s * 3 + 2 < preview_colors.len() {
+                    preview_colors[s * 3..s * 3 + 3].copy_from_slice(&REGION_HIGHLIGHT);
+                }
+            }
+        }
         if preview_colors.is_empty()
             && let Some(block) = &ws.led_block
             && k::k681::effects_sim::active(block)
@@ -187,6 +203,37 @@ impl Render for RootView {
                                                     workspace: Some(self.workspace.clone()),
                                                 })
                                                 .into_any_element(),
+                                            DeviceKind::M725 => gpui::div()
+                                                .child("Mouse support is deferred.")
+                                                .into_any_element(),
+                                        },
+                                        DeviceTab::ReflexTap => match active_device {
+                                            DeviceKind::K681 => reflex_panel(
+                                                self.workspace.clone(),
+                                                ReflexPanelState {
+                                                    scale,
+                                                    colors: preview_colors.clone(),
+                                                    active: ws.reflex_game.is_active(),
+                                                    over: ws.reflex_game.is_over(),
+                                                    score: ws.reflex_game.score(),
+                                                    strikes: ws.reflex_game.strikes(),
+                                                    combo: ws.reflex_game.combo(),
+                                                    best_combo: ws.reflex_game.best_combo(),
+                                                    best_score: ws.game_best_score,
+                                                    multiplier: ws.reflex_game.score_multiplier(),
+                                                    saved_custom: ws.is_saved_custom_selected(),
+                                                    region_open: ws.game_region_open,
+                                                    region_choices: ws.region_choices(),
+                                                    region_current: ws.game_region_sel.clone(),
+                                                    region_renaming: ws.game_region_renaming.clone(),
+                                                    region_rename_seq: ws.game_region_rename_seq,
+                                                    toggle_bounds: ws.game_region_toggle_bounds.clone(),
+                                                    secs: ws.reflex_game.elapsed_ms() / 1000,
+                                                    region_label: ws.game_region_label(),
+                                                    warning: ws.game_warning.clone(),
+                                                },
+                                            )
+                                            .into_any_element(),
                                             DeviceKind::M725 => gpui::div()
                                                 .child("Mouse support is deferred.")
                                                 .into_any_element(),
@@ -577,6 +624,7 @@ impl Render for TabBar {
                 let label = tab.label();
                 let glyph = match *tab {
                     DeviceTab::Preview => ui::ICON_KEYBOARD,
+                    DeviceTab::ReflexTap => ui::ICON_TIMER,
                     DeviceTab::Mapping => ui::ICON_LAYERS,
                     DeviceTab::Macros => ui::ICON_LIST,
                     DeviceTab::Rgb => ui::ICON_PALETTE,

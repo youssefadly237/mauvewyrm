@@ -22,7 +22,9 @@ use super::protocol::{
     REPORT_ID, RGB_TABLE_LEN, VENDOR_ID, VENDOR_USAGE_PAGE,
 };
 use hidapi::HidApi;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -583,6 +585,104 @@ fn dongle_read_body(
     Err(TransportError::InvalidReport)
 }
 
+/// Whether an enumerated entry is a boot-keyboard input node of this
+/// keyboard (wired/dongle interface 0, or any Bluetooth collection).
+fn is_boot_keyboard_interface(d: &hidapi::DeviceInfo) -> bool {
+    (d.vendor_id() == VENDOR_ID && d.product_id() == PRODUCT_ID && d.interface_number() == 0)
+        || (d.vendor_id() == DONGLE_VENDOR_ID
+            && d.product_id() == DONGLE_PRODUCT_ID
+            && d.interface_number() == 0)
+        || (d.vendor_id() == DONGLE_VENDOR_ID
+            && (d.product_id() == BLUETOOTH_PRODUCT_ID || d.product_id() == BLUETOOTH5_PRODUCT_ID))
+}
+
+fn boot_usages(report: &[u8]) -> Option<[u8; 6]> {
+    let mut usages = [0u8; 6];
+    if report.len() == 8 {
+        usages.copy_from_slice(&report[2..8]);
+        Some(usages)
+    } else if report.len() == 9 && report[0] == 1 {
+        usages.copy_from_slice(&report[3..9]);
+        Some(usages)
+    } else {
+        None
+    }
+}
+
+/// Background reader for physical key presses on this keyboard's own
+/// input nodes. Yields newly pressed HID usages. Reading hidraw does
+/// not consume the reports the system typing path receives.
+pub struct InputListener {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    rx: mpsc::Receiver<u8>,
+}
+
+impl InputListener {
+    pub fn start() -> Option<Self> {
+        let api = HidApi::new().ok()?;
+        let mut devices: Vec<hidapi::HidDevice> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for info in api.device_list().filter(|d| is_boot_keyboard_interface(d)) {
+            if !seen.insert(info.path().to_string_lossy().into_owned()) {
+                continue;
+            }
+            if let Ok(dev) = info.open_device(&api) {
+                devices.push(dev);
+            }
+        }
+        if devices.is_empty() {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let mut prev: Vec<[u8; 6]> = vec![[0u8; 6]; devices.len()];
+            let mut buf = [0u8; 16];
+            while !thread_stop.load(Ordering::Relaxed) {
+                for (idx, dev) in devices.iter().enumerate() {
+                    let Ok(n) = dev.read_timeout(&mut buf, 10) else {
+                        continue;
+                    };
+                    let Some(mut usages) = boot_usages(&buf[..n]) else {
+                        continue;
+                    };
+                    usages.sort_unstable();
+                    for &usage in &usages {
+                        if usage != 0 && !prev[idx].contains(&usage) {
+                            let _ = tx.send(usage);
+                        }
+                    }
+                    prev[idx] = usages;
+                }
+            }
+        });
+        Some(Self {
+            stop,
+            handle: Some(handle),
+            rx,
+        })
+    }
+
+    pub fn try_recv(&self) -> Option<u8> {
+        self.rx.try_recv().ok()
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for InputListener {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 fn build_write_request(cmd: Command, param: u8, data: &[u8]) -> Vec<u8> {
     build_write_request_paged(cmd, param, PAGE_COUNT_ONE, PAGE_INDEX_FIRST, data)
 }
@@ -1022,6 +1122,61 @@ impl MusicWriter {
             }
             Connection::Dongle(_) => write_music_frame_on(conn, data),
         })
+    }
+}
+
+/// Streams frames to the keyboard on its own thread (latest
+/// frame wins), so slow dongle writes never block the caller.
+pub(crate) struct FrameWriter {
+    tx: std::sync::mpsc::Sender<[u8; MUSIC_FRAME_LEN]>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FrameWriter {
+    pub fn start() -> Option<Self> {
+        let writer = MusicWriter::open().ok()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_stop = std::sync::Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let mut latest: Option<[u8; MUSIC_FRAME_LEN]> = None;
+            while !thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                match rx.recv_timeout(std::time::Duration::from_millis(5)) {
+                    Ok(frame) => latest = Some(frame),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                while let Ok(frame) = rx.try_recv() {
+                    latest = Some(frame);
+                }
+                if let Some(frame) = latest.take() {
+                    let _ = writer.write_frame(&frame);
+                }
+            }
+        });
+        Some(Self {
+            tx,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn send(&self, frame: [u8; MUSIC_FRAME_LEN]) {
+        let _ = self.tx.send(frame);
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for FrameWriter {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 

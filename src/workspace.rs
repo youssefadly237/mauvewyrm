@@ -23,6 +23,7 @@ pub(crate) enum DeviceKind {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeviceTab {
     Preview,
+    ReflexTap,
     Mapping,
     Macros,
     Rgb,
@@ -43,6 +44,7 @@ impl DeviceKind {
         match self {
             DeviceKind::K681 => &[
                 DeviceTab::Preview,
+                DeviceTab::ReflexTap,
                 DeviceTab::Mapping,
                 DeviceTab::Macros,
                 DeviceTab::Rgb,
@@ -64,6 +66,7 @@ impl DeviceTab {
     pub(crate) fn label(self) -> &'static str {
         match self {
             DeviceTab::Preview => "Preview",
+            DeviceTab::ReflexTap => "Reflex Tap",
             DeviceTab::Mapping => "Mapping",
             DeviceTab::Macros => "Macros",
             DeviceTab::Rgb => "RGB",
@@ -90,6 +93,22 @@ pub(crate) struct Profile {
     pub(crate) macro_blob: Vec<u8>,
 }
 
+/// A user-saved game region (named set of key slots).
+#[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CustomRegion {
+    pub name: String,
+    pub slots: Vec<u8>,
+}
+
+/// Which game region is selected: a preset, a saved custom region,
+/// or the working custom marks.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum GameRegionSel {
+    Preset(usize),
+    Saved(String),
+    Working,
+}
+
 /// Persisted app preferences (music + UI), auto-saved on change.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AppState {
@@ -103,6 +122,16 @@ pub(crate) struct AppState {
     pub(crate) active_device: String,
     pub(crate) active_tab: String,
     pub(crate) selected_profile: Option<usize>,
+    #[serde(default)]
+    pub(crate) game_region: String,
+    #[serde(default)]
+    pub(crate) game_custom_marks: Vec<u8>,
+    #[serde(default)]
+    pub(crate) game_custom_regions: Vec<CustomRegion>,
+    #[serde(default)]
+    pub(crate) game_best_score: u32,
+    #[serde(default)]
+    pub(crate) game_best_combo: u32,
 }
 
 pub(crate) struct Workspace {
@@ -130,6 +159,24 @@ pub(crate) struct Workspace {
     pub(crate) preview_tick: u64,
     pub(crate) preview_presses: Vec<(u8, u64)>,
     pub(crate) preview_sim: k::k681::effects_sim::Sim,
+    pub(crate) reflex_game: crate::reflex_game::ReflexGame,
+    pub(crate) game_input: Option<k::k681::transport::InputListener>,
+    pub(crate) game_reverse: std::collections::HashMap<u8, u8>,
+    pub(crate) game_warning: Option<String>,
+    pub(crate) game_region_sel: GameRegionSel,
+    pub(crate) game_custom_regions: Vec<CustomRegion>,
+    pub(crate) game_custom: [bool; 126],
+    pub(crate) game_best_score: u32,
+    pub(crate) game_best_combo: u32,
+    pub(crate) game_region_open: bool,
+    pub(crate) game_region_closed_at: Option<std::time::Instant>,
+    pub(crate) game_region_renaming: Option<String>,
+    pub(crate) game_region_rename_seq: u64,
+    pub(crate) game_region_last_click: Option<(String, std::time::Instant)>,
+    pub(crate) game_region_toggle_bounds:
+        std::rc::Rc<std::cell::RefCell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    pub(crate) game_writer: Option<k::k681::transport::FrameWriter>,
+    pub(crate) game_last_frame: [u8; k::k681::protocol::MUSIC_FRAME_LEN],
     /// Last Preview advance instant (wall-clock pacing).
     pub(crate) preview_last: Option<std::time::Instant>,
     pub(crate) rgb_body: Option<Vec<u8>>,
@@ -192,6 +239,23 @@ impl Workspace {
             preview_tick: 0,
             preview_presses: Vec::new(),
             preview_sim: k::k681::effects_sim::Sim::new(),
+            reflex_game: crate::reflex_game::ReflexGame::new(),
+            game_input: None,
+            game_reverse: std::collections::HashMap::new(),
+            game_warning: None,
+            game_region_sel: GameRegionSel::Preset(0),
+            game_custom_regions: Vec::new(),
+            game_custom: [false; 126],
+            game_best_score: 0,
+            game_best_combo: 0,
+            game_region_open: false,
+            game_region_closed_at: None,
+            game_region_renaming: None,
+            game_region_rename_seq: 0,
+            game_region_last_click: None,
+            game_region_toggle_bounds: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            game_writer: None,
+            game_last_frame: [0u8; k::k681::protocol::MUSIC_FRAME_LEN],
             preview_last: None,
             rgb_body: None,
             rgb_selected: None,
@@ -282,6 +346,17 @@ impl Workspace {
             active_device: self.active_device.model_name().to_string(),
             active_tab: self.active_tab.label().to_string(),
             selected_profile: self.selected_profile,
+            game_region: self.game_region_key(),
+            game_custom_marks: self
+                .game_custom
+                .iter()
+                .enumerate()
+                .filter(|&(_, &m)| m)
+                .map(|(slot, _)| slot as u8)
+                .collect(),
+            game_custom_regions: self.game_custom_regions.clone(),
+            game_best_score: self.game_best_score,
+            game_best_combo: self.game_best_combo,
         }
     }
 
@@ -319,6 +394,30 @@ impl Workspace {
             self.active_tab = DeviceTab::Preview;
         }
         self.selected_profile = state.selected_profile;
+        self.game_custom_regions = state.game_custom_regions;
+        self.game_custom = [false; 126];
+        for slot in state.game_custom_marks {
+            if let Some(marked) = self.game_custom.get_mut(slot as usize) {
+                *marked = true;
+            }
+        }
+        self.game_region_sel = if let Some(name) = state.game_region.strip_prefix("custom:") {
+            if self.game_custom_regions.iter().any(|r| r.name == name) {
+                GameRegionSel::Saved(name.to_string())
+            } else {
+                GameRegionSel::Preset(0)
+            }
+        } else if state.game_region == "working" {
+            GameRegionSel::Working
+        } else {
+            Self::GAME_PRESET_NAMES
+                .iter()
+                .position(|p| *p == state.game_region)
+                .map(GameRegionSel::Preset)
+                .unwrap_or(GameRegionSel::Preset(0))
+        };
+        self.game_best_score = state.game_best_score;
+        self.game_best_combo = state.game_best_combo;
         self.ensure_selected_profile();
     }
 
@@ -382,6 +481,10 @@ impl Workspace {
         if self.music_streamer.is_some() {
             return;
         }
+        // Music and Reflex Tap are mutually exclusive streams.
+        if self.reflex_game.is_active() {
+            self.stop_reflex_game();
+        }
         match k::k681::music::streamer::MusicStreamer::start(self.music_config()) {
             Ok(streamer) => {
                 self.music_streamer = Some(streamer);
@@ -412,27 +515,313 @@ impl Workspace {
         self.led_last_edit = Some(std::time::Instant::now());
     }
 
+    /// Slots in the selected region whose physical presses the game can
+    /// detect from one matrix layer: plain single-key entries whose
+    /// usage is unique in the whole layer. Returns (usable slots,
+    /// usage -> slot map, excluded count within the region).
+    fn game_usable_slots(
+        matrix: &[u8],
+        region: &[u8],
+    ) -> (Vec<u8>, std::collections::HashMap<u8, u8>, usize) {
+        let mut counts: std::collections::HashMap<u8, usize> = std::collections::HashMap::new();
+        for key in k::k681::layout::KEYS {
+            let entry = matrix.get(key.slot as usize * 4..key.slot as usize * 4 + 4);
+            if let Some(&[0, 0, 0, usage]) = entry
+                && usage != 0
+            {
+                *counts.entry(usage).or_insert(0) += 1;
+            }
+        }
+        let mut slots = Vec::new();
+        let mut reverse = std::collections::HashMap::new();
+        for &slot in region {
+            let entry = matrix.get(slot as usize * 4..slot as usize * 4 + 4);
+            if let Some(&[0, 0, 0, usage]) = entry
+                && usage != 0
+                && counts[&usage] == 1
+            {
+                slots.push(slot);
+                reverse.insert(usage, slot);
+            }
+        }
+        let excluded = region.len() - slots.len();
+        (slots, reverse, excluded)
+    }
+
+    const GAME_PRESET_NAMES: [&str; 5] = [
+        "All keys",
+        "Left half",
+        "Right half",
+        "Top rows",
+        "Bottom rows",
+    ];
+
+    pub(crate) fn game_region_slots(&self) -> Vec<u8> {
+        use k::k681::layout::{CANVAS_W, KEYS};
+        fn collect(pred: impl Fn(&k::k681::layout::KeySpec) -> bool) -> Vec<u8> {
+            KEYS.iter().filter(|k| pred(k)).map(|k| k.slot).collect()
+        }
+        match &self.game_region_sel {
+            GameRegionSel::Preset(1) => collect(|k| k.x < CANVAS_W / 2.0),
+            GameRegionSel::Preset(2) => collect(|k| k.x >= CANVAS_W / 2.0),
+            GameRegionSel::Preset(3) => collect(|k| k.y < 80.0),
+            GameRegionSel::Preset(4) => collect(|k| k.y > 170.0),
+            GameRegionSel::Saved(name) => self
+                .game_custom_regions
+                .iter()
+                .find(|r| &r.name == name)
+                .map(|r| r.slots.clone())
+                .unwrap_or_else(|| collect(|_| true)),
+            GameRegionSel::Working => collect(|k| self.game_custom[k.slot as usize]),
+            _ => collect(|_| true),
+        }
+    }
+
+    pub(crate) fn game_region_label(&self) -> String {
+        match &self.game_region_sel {
+            GameRegionSel::Preset(i) => format!("Region: {}", Self::GAME_PRESET_NAMES[*i]),
+            GameRegionSel::Saved(name) => format!("Region: {name}"),
+            GameRegionSel::Working => {
+                let marked = self.game_custom.iter().filter(|&&m| m).count();
+                format!("Region: Custom ({marked} keys)")
+            }
+        }
+    }
+
+    pub(crate) fn is_saved_custom_selected(&self) -> bool {
+        matches!(self.game_region_sel, GameRegionSel::Saved(_))
+    }
+
+    pub(crate) fn region_choices(&self) -> Vec<(String, GameRegionSel)> {
+        let mut choices: Vec<(String, GameRegionSel)> = (0..Self::GAME_PRESET_NAMES.len())
+            .map(|i| {
+                (
+                    Self::GAME_PRESET_NAMES[i].to_string(),
+                    GameRegionSel::Preset(i),
+                )
+            })
+            .collect();
+        for region in &self.game_custom_regions {
+            choices.push((
+                region.name.clone(),
+                GameRegionSel::Saved(region.name.clone()),
+            ));
+        }
+        choices.push(("Custom (marked keys)".to_string(), GameRegionSel::Working));
+        choices
+    }
+
+    pub(crate) fn set_game_region(&mut self, sel: GameRegionSel) {
+        if !self.reflex_game.is_active() {
+            self.game_region_sel = sel;
+        }
+        self.game_region_open = false;
+    }
+
+    pub(crate) fn rename_game_region(&mut self, old: &str, value: String) {
+        let new = value.trim().to_string();
+        self.game_region_renaming = None;
+        if new.is_empty()
+            || self
+                .game_custom_regions
+                .iter()
+                .any(|r| r.name == new && r.name != old)
+        {
+            return;
+        }
+        if let Some(region) = self.game_custom_regions.iter_mut().find(|r| r.name == old) {
+            region.name = new.clone();
+        }
+        if self.game_region_sel == GameRegionSel::Saved(old.to_string()) {
+            self.game_region_sel = GameRegionSel::Saved(new);
+        }
+    }
+
+    pub(crate) fn toggle_game_custom_slot(&mut self, slot: u8) {
+        if self.reflex_game.is_active() {
+            return;
+        }
+        if let Some(marked) = self.game_custom.get_mut(slot as usize) {
+            *marked = !*marked;
+            self.game_region_sel = GameRegionSel::Working;
+        }
+    }
+
+    /// Save the current custom marks as a named region and select it.
+    pub(crate) fn save_game_region(&mut self) {
+        if self.reflex_game.is_active() {
+            return;
+        }
+        let marks: Vec<u8> = self
+            .game_custom
+            .iter()
+            .enumerate()
+            .filter(|&(_, &m)| m)
+            .map(|(slot, _)| slot as u8)
+            .collect();
+        if marks.len() < crate::reflex_game::MIN_FIELD_SLOTS {
+            self.game_warning = Some(format!(
+                "Mark at least {} keys first to save a region.",
+                crate::reflex_game::MIN_FIELD_SLOTS
+            ));
+            return;
+        }
+        let mut n = self.game_custom_regions.len() + 1;
+        let mut name = format!("My region {n}");
+        while self.game_custom_regions.iter().any(|r| r.name == name) {
+            n += 1;
+            name = format!("My region {n}");
+        }
+        self.game_custom_regions.push(CustomRegion {
+            name: name.clone(),
+            slots: marks,
+        });
+        self.game_region_sel = GameRegionSel::Saved(name);
+        self.game_warning = None;
+    }
+
+    pub(crate) fn delete_game_region(&mut self) {
+        if let GameRegionSel::Saved(name) = &self.game_region_sel {
+            self.game_custom_regions.retain(|r| &r.name != name);
+            self.game_region_sel = GameRegionSel::Preset(0);
+        }
+    }
+
+    fn game_region_key(&self) -> String {
+        match &self.game_region_sel {
+            GameRegionSel::Preset(i) => Self::GAME_PRESET_NAMES[*i].to_string(),
+            GameRegionSel::Saved(name) => format!("custom:{name}"),
+            GameRegionSel::Working => "working".to_string(),
+        }
+    }
+
+    pub(crate) fn stop_reflex_game(&mut self) {
+        self.reflex_game.stop();
+        self.game_input = None;
+        self.game_writer = None;
+        self.game_reverse.clear();
+        self.game_warning = None;
+    }
+
+    pub(crate) fn toggle_reflex_game(&mut self) {
+        if self.reflex_game.is_active() && !self.reflex_game.is_over() {
+            self.stop_reflex_game();
+        } else {
+            // Music and Reflex Tap are mutually exclusive streams.
+            if self.music_streamer.is_some() {
+                self.stop_music();
+            }
+            let matrix = k::k681::transport::read_matrix(0)
+                .unwrap_or_else(|_| k::k681::transport::FACTORY_LAYER0.to_vec());
+            let region = self.game_region_slots();
+            let (slots, reverse, excluded) = Self::game_usable_slots(&matrix, &region);
+            if slots.len() < crate::reflex_game::MIN_FIELD_SLOTS {
+                self.game_warning = Some(format!(
+                    "Select at least {} playable keys for this region - {} found. \
+                     Click keys to mark a custom region, or pick a bigger preset.",
+                    crate::reflex_game::MIN_FIELD_SLOTS,
+                    slots.len()
+                ));
+                return;
+            }
+            self.game_reverse = reverse;
+            self.game_warning = (excluded > 0).then(|| {
+                format!(
+                    "{excluded} keys in this region can't be detected with your \
+                     current mapping and are left out of the game (remapped, Fn \
+                     or special keys)."
+                )
+            });
+            self.game_input = k::k681::transport::InputListener::start();
+            self.game_writer = k::k681::transport::FrameWriter::start();
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1);
+            self.reflex_game
+                .start(seed, &slots, k::k681::protocol::MUSIC_FRAME_LEN);
+            self.status = "Reflex Tap running".to_string();
+            crate::beep::sequence(&[(660, 80), (880, 140)]);
+        }
+    }
+
+    pub(crate) fn reflex_click(&mut self, slot: u8) {
+        use crate::reflex_game::ClickOutcome;
+        match self.reflex_game.click(slot) {
+            ClickOutcome::Hit => {
+                let freq = 660 + (self.reflex_game.combo().min(10) * 40);
+                crate::beep::tone(freq, 60);
+            }
+            ClickOutcome::Bonus => crate::beep::sequence(&[(1046, 70), (1318, 110)]),
+            ClickOutcome::Decoy => crate::beep::tone(160, 140),
+            ClickOutcome::Miss => crate::beep::tone(220, 40),
+            ClickOutcome::Inactive => {}
+        }
+    }
+
     /// Advance the Preview effect simulation by wall-clock elapsed
     /// time and notify when the Preview tab should redraw.
     pub(crate) fn advance_preview(&mut self, cx: &mut gpui::Context<Self>) {
         self.preview_tick = self.preview_tick.wrapping_add(1);
-        if self.active_tab != DeviceTab::Preview {
+        if self.active_tab != DeviceTab::Preview && self.active_tab != DeviceTab::ReflexTap {
+            // Discard game input while away so keystrokes typed on other
+            // tabs do not burst into the game on return.
+            if let Some(input) = &self.game_input {
+                while input.try_recv().is_some() {}
+            }
             return;
         }
         let presses = std::mem::take(&mut self.preview_presses);
+        let now = std::time::Instant::now();
+        let elapsed_ms = self
+            .preview_last
+            .map(|t| t.elapsed().as_millis() as u32)
+            .unwrap_or(62)
+            .min(500);
+        self.preview_last = Some(now);
+        if self.reflex_game.is_active() && self.active_tab == DeviceTab::ReflexTap {
+            let events: Vec<u8> = match &self.game_input {
+                Some(input) => std::iter::from_fn(|| input.try_recv()).take(32).collect(),
+                None => Vec::new(),
+            };
+            for usage in events {
+                if let Some(&slot) = self.game_reverse.get(&usage) {
+                    self.reflex_click(slot);
+                }
+            }
+            let was_over = self.reflex_game.is_over();
+            let strikes_before = self.reflex_game.strikes();
+            self.reflex_game.update(elapsed_ms as u64);
+            if let Some(writer) = &self.game_writer {
+                let frame = self.reflex_game.frame();
+                let mut arr = [0u8; k::k681::protocol::MUSIC_FRAME_LEN];
+                let take = frame.len().min(k::k681::protocol::MUSIC_FRAME_LEN);
+                arr[..take].copy_from_slice(&frame[..take]);
+                if arr != self.game_last_frame {
+                    writer.send(arr);
+                    self.game_last_frame = arr;
+                }
+            }
+            if !was_over && self.reflex_game.is_over() {
+                if self.reflex_game.score() > self.game_best_score {
+                    self.game_best_score = self.reflex_game.score();
+                }
+                if self.reflex_game.best_combo() > self.game_best_combo {
+                    self.game_best_combo = self.reflex_game.best_combo();
+                }
+                crate::beep::sequence(&[(660, 120), (440, 120), (220, 200)]);
+            } else if self.reflex_game.strikes() > strikes_before {
+                crate::beep::tone(300, 120);
+            }
+            cx.notify();
+            return;
+        }
         let notify = !presses.is_empty()
             || self
                 .led_block
                 .as_deref()
                 .is_some_and(k::k681::effects_sim::animates);
         if let Some(block) = self.led_block.clone() {
-            let now = std::time::Instant::now();
-            let elapsed_ms = self
-                .preview_last
-                .map(|t| t.elapsed().as_millis() as u32)
-                .unwrap_or(62)
-                .min(500);
-            self.preview_last = Some(now);
             self.preview_sim.advance(
                 &block,
                 self.fx_rgb_table
@@ -660,6 +1049,58 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_usable_slots_excludes_remapped_duplicates() {
+        let mut matrix = vec![0u8; 512];
+        let put = |m: &mut Vec<u8>, slot: u8, e: [u8; 4]| {
+            let s = slot as usize;
+            m[s * 4..s * 4 + 4].copy_from_slice(&e);
+        };
+        let keys = k::k681::layout::KEYS;
+        let (s0, s1, s2, s3) = (keys[0].slot, keys[1].slot, keys[2].slot, keys[3].slot);
+        put(&mut matrix, s0, [0, 0, 0, 0x29]); // plain unique usage
+        put(&mut matrix, s1, [0, 0, 0, 0x1e]); // duplicate usage pair
+        put(&mut matrix, s2, [0, 0, 0, 0x1e]);
+        put(&mut matrix, s3, [7, 0, 0, 4]); // command entry
+        let region: Vec<u8> = k::k681::layout::KEYS.iter().map(|k| k.slot).collect();
+        let (slots, reverse, excluded) = Workspace::game_usable_slots(&matrix, &region);
+        assert!(slots.contains(&s0));
+        assert!(!slots.contains(&s1));
+        assert!(!slots.contains(&s2));
+        assert!(!slots.contains(&s3));
+        assert_eq!(reverse.get(&0x29), Some(&s0));
+        assert!(excluded >= 3);
+    }
+
+    #[test]
+    fn game_custom_region_save_cycle_delete() {
+        let mut ws = Workspace::new();
+        // Start clean regardless of any persisted state on this machine.
+        ws.game_custom_regions.clear();
+        ws.game_custom = [false; 126];
+        ws.game_region_sel = GameRegionSel::Preset(0);
+        let keys = k::k681::layout::KEYS;
+        for key in &keys[..crate::reflex_game::MIN_FIELD_SLOTS] {
+            ws.toggle_game_custom_slot(key.slot);
+        }
+        assert_eq!(ws.game_region_sel, GameRegionSel::Working);
+        ws.save_game_region();
+        assert_eq!(ws.game_custom_regions.len(), 1);
+        assert!(ws.is_saved_custom_selected());
+        let saved_slots = ws.game_custom_regions[0].slots.clone();
+        assert_eq!(saved_slots.len(), crate::reflex_game::MIN_FIELD_SLOTS);
+        ws.set_game_region(GameRegionSel::Working);
+        assert_eq!(ws.game_region_sel, GameRegionSel::Working);
+        ws.set_game_region(GameRegionSel::Preset(0));
+        assert_eq!(ws.game_region_sel, GameRegionSel::Preset(0));
+        // Delete requires the saved region selected.
+        let saved_name = ws.game_custom_regions[0].name.clone();
+        ws.game_region_sel = GameRegionSel::Saved(saved_name);
+        ws.delete_game_region();
+        assert!(ws.game_custom_regions.is_empty());
+        assert_eq!(ws.game_region_sel, GameRegionSel::Preset(0));
+    }
 
     #[test]
     fn profile_round_trips_through_json() {
