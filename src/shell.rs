@@ -57,7 +57,14 @@ impl Render for RootView {
         let status = ws.status.clone();
         let diagnostic_text = match &ws.led_block {
             Some(block) => hex_dump(block),
-            None => status.clone(),
+            None => {
+                let denied = k::k681::transport::TransportError::PermissionDenied.to_string();
+                if status.ends_with(&denied) {
+                    denied
+                } else {
+                    status.clone()
+                }
+            }
         };
         let diagnostic_lines: Vec<String> = diagnostic_text
             .lines()

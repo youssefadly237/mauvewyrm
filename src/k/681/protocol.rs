@@ -37,6 +37,9 @@ pub const PRODUCT_ID: u16 = 0x010c;
 /// HID interface that exposes the configuration feature reports.
 pub const CONFIG_INTERFACE_NUMBER: i32 = 1;
 
+/// HID usage page of the config interface.
+pub const VENDOR_USAGE_PAGE: u16 = 0xff00;
+
 // ---------------------------------------------------------------------------
 // Feature-report framing
 // ---------------------------------------------------------------------------

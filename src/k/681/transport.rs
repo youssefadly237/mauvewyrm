@@ -15,7 +15,7 @@ use super::protocol::{
     HDR_LENGTH_HI, HDR_LENGTH_LO, HDR_PAGE_COUNT, HDR_PAGE_INDEX, HDR_PARAM, HDR_REPORT_ID,
     HDR_RESERVED, HEADER_LEN, LED_BLOCK_LEN, LED_MARKER, LED_MARKER_OFFSET, MATRIX_LAYER_COUNT,
     MATRIX_LEN, MUSIC_FRAME_LEN, PACKET_LEN, PAGE_COUNT_ONE, PAGE_INDEX_FIRST, PARAM_NONE,
-    PRODUCT_ID, REPORT_ID, RGB_TABLE_LEN, VENDOR_ID,
+    PRODUCT_ID, REPORT_ID, RGB_TABLE_LEN, VENDOR_ID, VENDOR_USAGE_PAGE,
 };
 use hidapi::HidApi;
 use std::sync::{Mutex, OnceLock};
@@ -37,6 +37,18 @@ pub enum TransportError {
     /// signature, so traffic to it is refused.
     #[error("device did not answer as a K681 (LED block signature mismatch)")]
     WrongDevice,
+    /// The config interface exists but cannot be opened (Linux
+    /// hidraw permissions).
+    #[error(
+        "# cannot open the K681 config interface (permission denied). \
+         On Linux run:\n\
+         echo 'SUBSYSTEM==\"hidraw\", ATTRS{{idVendor}}==\"258a\", \
+         ATTRS{{idProduct}}==\"010c\", TAG+=\"uaccess\"' \
+         | sudo tee /etc/udev/rules.d/70-mauvewyrm.rules \
+         && sudo udevadm control --reload-rules && sudo udevadm trigger\n\
+         # then replug the keyboard"
+    )]
+    PermissionDenied,
     #[error("HID: {0}")]
     Hid(#[from] hidapi::HidError),
     #[error("invalid HID report")]
@@ -47,19 +59,61 @@ pub enum TransportError {
 
 pub type Result<T> = std::result::Result<T, TransportError>;
 
-/// Open interface 1 by VID/PID and verify the K681 LED-block signature.
-/// Callers must hold the connection lock (see [`with_device`]).
+/// Whether an enumerated entry sits on the K681 config interface.
+fn is_config_interface(d: &hidapi::DeviceInfo) -> bool {
+    d.vendor_id() == VENDOR_ID
+        && d.product_id() == PRODUCT_ID
+        && (d.interface_number() == CONFIG_INTERFACE_NUMBER || d.usage_page() == VENDOR_USAGE_PAGE)
+}
+
+/// Open the config interface and verify the K681 LED-block signature.
+///
+/// Windows exposes every top-level HID collection of an interface as
+/// its own device path, and only one of them accepts the config
+/// feature report (the others fail with "Incorrect function"), so
+/// each candidate is tried in turn. Callers must hold the connection
+/// lock (see [`with_device`]).
 fn open_verified_device() -> Result<hidapi::HidDevice> {
     let api = HidApi::new()?;
-    let info = api
-        .device_list()
-        .find(|d| {
-            d.vendor_id() == VENDOR_ID
-                && d.product_id() == PRODUCT_ID
-                && d.interface_number() == CONFIG_INTERFACE_NUMBER
-        })
-        .ok_or(TransportError::NoDevice)?;
-    let dev = info.open_device(&api)?;
+    let mut failure = TransportError::NoDevice;
+    for info in api.device_list().filter(|d| is_config_interface(d)) {
+        match open_and_verify(&api, info) {
+            Ok(dev) => return Ok(dev),
+            // A signature mismatch says more than a later collection
+            // refusing the report, so keep it; a permission error
+            // is next most specific.
+            Err(e) => {
+                if !matches!(
+                    failure,
+                    TransportError::WrongDevice | TransportError::PermissionDenied
+                ) {
+                    failure = e;
+                }
+            }
+        }
+    }
+    Err(failure)
+}
+
+fn is_permission_error(e: &hidapi::HidError) -> bool {
+    match e {
+        hidapi::HidError::IoError { error } => error.kind() == std::io::ErrorKind::PermissionDenied,
+        hidapi::HidError::HidApiError { message } => {
+            let m = message.to_lowercase();
+            m.contains("permission denied") || m.contains("access is denied")
+        }
+        _ => false,
+    }
+}
+
+fn open_and_verify(api: &HidApi, info: &hidapi::DeviceInfo) -> Result<hidapi::HidDevice> {
+    let dev = info.open_device(api).map_err(|e| {
+        if is_permission_error(&e) {
+            TransportError::PermissionDenied
+        } else {
+            e.into()
+        }
+    })?;
     // The VID/PID is a generic OEM pairing shared by many keyboards.
     // Verify the K681 LED-block signature before any traffic so writes
     // aimed at a look-alike device are refused instead of corrupting it.
@@ -107,11 +161,7 @@ fn with_device<T>(f: impl FnOnce(&hidapi::HidDevice) -> Result<T>) -> Result<T> 
 /// returns the product string when a matching device is attached.
 pub fn detect_k681() -> Option<String> {
     let api = HidApi::new().ok()?;
-    let info = api.device_list().find(|d| {
-        d.vendor_id() == VENDOR_ID
-            && d.product_id() == PRODUCT_ID
-            && d.interface_number() == CONFIG_INTERFACE_NUMBER
-    })?;
+    let info = api.device_list().find(|d| is_config_interface(d))?;
     Some(info.product_string().unwrap_or("K681").to_string())
 }
 
@@ -538,9 +588,29 @@ mod tests {
         MUSIC_FRAME_LEN, SELF_DEFINE_LED,
     };
     use super::{
-        COLOR_GROUP_BODY_LEN, MATRIX_LEN, TransportError, led_block_valid, write_all_matrix,
-        write_color_groups, write_music_frame,
+        COLOR_GROUP_BODY_LEN, MATRIX_LEN, TransportError, is_permission_error, led_block_valid,
+        write_all_matrix, write_color_groups, write_music_frame,
     };
+
+    #[test]
+    fn permission_errors_are_detected() {
+        let io_perm = hidapi::HidError::IoError {
+            error: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        };
+        assert!(is_permission_error(&io_perm));
+        let io_other = hidapi::HidError::IoError {
+            error: std::io::Error::from(std::io::ErrorKind::NotFound),
+        };
+        assert!(!is_permission_error(&io_other));
+        let msg = hidapi::HidError::HidApiError {
+            message: "Failed to open a device with path '/dev/hidraw2': Permission denied".into(),
+        };
+        assert!(is_permission_error(&msg));
+        let other = hidapi::HidError::HidApiError {
+            message: "HidD_SetFeature: Incorrect function".into(),
+        };
+        assert!(!is_permission_error(&other));
+    }
 
     #[test]
     fn write_all_matrix_rejects_a_single_layer() {

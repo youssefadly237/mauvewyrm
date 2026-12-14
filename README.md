@@ -29,8 +29,8 @@ because I don't own it, but contributions are welcome
 
 ## Installation
 
-The app should works on Linux, Windows (untested) and macOS (untested), no
-binaries for now but you can install directly from source
+The app should works on Linux, Windows and macOS (untested), no binaries for now
+but you can install directly from source
 
 ```bash
 cargo install --git https://github.com/youssefadly237/mauvewyrm
@@ -39,6 +39,37 @@ cargo install --git https://github.com/youssefadly237/mauvewyrm
 If you don't have cargo installed or you don't understand what is going in here
 just copy the link of the repo to any AI model and it will guide you through
 process.
+
+### Linux build dependencies
+
+Debian and Ubuntu:
+
+```bash
+sudo apt install build-essential \
+                 pkg-config \
+                 libudev-dev \
+                 libasound2-dev \
+                 libpipewire-0.3-dev \
+                 libgtk-3-dev \
+                 libxkbcommon-x11-dev
+```
+
+Other distros: install the equivalents (GTK 3, xkbcommon-x11, ALSA, PipeWire,
+libudev, and pkg-config development packages).
+
+### Linux device permissions
+
+If you get
+`Failed to open a device with path '/dev/hidrawN': Permission denied`, add a
+udev rule for the keyboard, then replug it:
+
+```bash
+printf '%s\n' 'KERNEL=="hidraw*", SUBSYSTEM=="hidraw", '\
+'ATTRS{idVendor}=="258a", ATTRS{idProduct}=="010c", TAG+="uaccess"' \
+  | sudo tee /etc/udev/rules.d/70-mauvewyrm.rules
+sudo udevadm control --reload-rules
+sudo udevadm trigger
+```
 
 ## Supported hardware
 
